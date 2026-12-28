@@ -46,3 +46,7 @@ next-env.d.ts
 .eslintcache
 .turbo
 .swc
+
+# local chat data and uploaded files
+/data/
+/public/uploads/
