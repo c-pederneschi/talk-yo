@@ -153,8 +153,13 @@ button { color: inherit; }
 .message-bubble { display: inline-block; max-width: 100%; padding: 9px 12px; border: 1px solid #edf0ed; border-radius: 3px 11px 11px 11px; background: #f7f9f6; }
 .message-bubble p { margin: 0; overflow-wrap: anywhere; color: #3e4741; font-size: 11px; line-height: 1.65; white-space: pre-wrap; }
 .message-grouped .message-bubble { border-radius: 3px 11px 11px 11px; }
-.image-link { display: block; }
-.image-link img { display: block; width: auto; max-width: min(100%, 320px); max-height: 260px; border-radius: 7px; object-fit: cover; }
+.image-preview-button { display: block; max-width: 100%; padding: 0; overflow: hidden; border: 0; border-radius: 7px; background: transparent; line-height: 0; cursor: zoom-in; }
+.image-preview-button img { display: block; width: auto; max-width: min(100%, 320px); max-height: 260px; border-radius: 7px; object-fit: cover; }
+.image-viewer { width: max-content; max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); margin: auto; padding: 42px 12px 12px; overflow: auto; border: 0; border-radius: 12px; background: #202521; }
+.image-viewer::backdrop { background: rgba(16, 22, 18, .82); backdrop-filter: blur(3px); }
+.image-viewer > img { display: block; max-width: calc(100vw - 48px); max-height: calc(100dvh - 80px); border-radius: 8px; object-fit: contain; }
+.image-viewer-close { position: absolute; top: 8px; right: 8px; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: #ffffff24; color: white; font-size: 22px; line-height: 1; cursor: pointer; }
+.image-viewer-close:hover { background: #ffffff40; }
 
 .composer-area { padding: 0 23px 14px; }
 .composer { padding: 10px 11px 9px 14px; border: 1px solid #e6ebe6; border-radius: 10px; background: #fff; box-shadow: 0 3px 10px rgba(45, 58, 46, .025); }

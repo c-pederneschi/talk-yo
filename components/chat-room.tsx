@@ -49,10 +49,12 @@ export default function ChatRoom({
   const [sendingImage, setSendingImage] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [error, setError] = useState("");
+  const [previewImage, setPreviewImage] = useState<string | null>(null);
   const socketRef = useRef<ChatSocket | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const previewDialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
     const socket: ChatSocket = io({ autoConnect: false });
@@ -91,6 +93,14 @@ export default function ChatRoom({
       behavior: "smooth",
     });
   }, [messages]);
+
+  useEffect(() => {
+    const dialog = previewDialogRef.current;
+    if (!dialog) return;
+
+    if (previewImage && !dialog.open) dialog.showModal();
+    else if (!previewImage && dialog.open) dialog.close();
+  }, [previewImage]);
 
   const sendMessage = useCallback(
     (imageUrl?: string) => {
@@ -293,15 +303,15 @@ export default function ChatRoom({
                       <div className="message-bubble">
                         {message.text && <p>{message.text}</p>}
                         {message.imageUrl && (
-                          <a
-                            className="image-link"
-                            href={message.imageUrl}
-                            target="_blank"
-                            rel="noreferrer"
+                          <button
+                            className="image-preview-button"
+                            type="button"
+                            onClick={() => setPreviewImage(message.imageUrl)}
+                            aria-label="Ampliar imagem compartilhada"
                           >
                             {/* eslint-disable-next-line @next/next/no-img-element */}
                             <img src={message.imageUrl} alt="Imagem compartilhada no chat" />
-                          </a>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -420,6 +430,28 @@ export default function ChatRoom({
         <span>um cantinho para boas conversas <span className="footer-heart">♥</span></span>
         <span>talkyo © 2025</span>
       </footer>
+      <dialog
+        className="image-viewer"
+        ref={previewDialogRef}
+        aria-label="Imagem ampliada"
+        onClose={() => setPreviewImage(null)}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) setPreviewImage(null);
+        }}
+      >
+        <button
+          className="image-viewer-close"
+          type="button"
+          aria-label="Fechar imagem ampliada"
+          onClick={() => setPreviewImage(null)}
+        >
+          ×
+        </button>
+        {previewImage && (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={previewImage} alt="Imagem ampliada compartilhada no chat" />
+        )}
+      </dialog>
     </main>
   );
 }
