@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import type { ChatMessage, RoomMember } from "@/lib/chat-types";
 import { avatarColor, formatTime, initials } from "@/lib/format";
+import { isOnlyEmojis } from "@/lib/emojis";
 import { splitMessageText } from "@/lib/message-text";
 
 interface MessageItemProps {
@@ -20,7 +21,7 @@ interface MessageItemProps {
 function MessageText({ message, viewerId }: { message: ChatMessage; viewerId: number | null }) {
   const { mentions } = message;
   return (
-    <p>
+    <p className={isOnlyEmojis(message.text) ? "only-emojis" : undefined}>
       {splitMessageText(message.text, mentions.map((mention) => mention.name)).map(
         (part, index) => {
           if (part.type === "text") return part.text;

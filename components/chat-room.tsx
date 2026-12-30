@@ -9,6 +9,7 @@ import type {
   RoomMember,
   ServerToClientEvents,
 } from "@/lib/chat-types";
+import EmojiPicker from "@/components/emoji-picker";
 import MentionsBox from "@/components/mentions-box";
 import MessageItem from "@/components/message-item";
 import ThemePicker from "@/components/theme-picker";
@@ -27,7 +28,6 @@ type ChatSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 const maxTextLength = 500;
 const loadedMessages = 100;
 const sendTimeout = 10_000;
-const emojis = ["😀", "😂", "😍", "🥹", "😎", "🤔", "👋", "❤️", "🔥", "🎉", "🙌", "✨"];
 
 const joinRetryDelay = 4_000;
 const reconnectTimeout = 20_000;
@@ -129,6 +129,9 @@ export default function ChatRoom({
   const contentRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const caretRef = useRef<number | null>(null);
+  // Onde a pessoa estava escrevendo, mesmo com o foco na janela de emojis; null é o fim.
+  const lastCaretRef = useRef<number | null>(null);
+  const emojiToggleRef = useRef<HTMLButtonElement>(null);
   const memberIdRef = useRef<number | null>(null);
   const soundOnRef = useRef(true);
   const latestIdRef = useRef(0);
@@ -211,8 +214,13 @@ export default function ChatRoom({
     if (!input) return;
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+    if (!draft) lastCaretRef.current = null;
     if (caretRef.current !== null) {
-      input.setSelectionRange(caretRef.current, caretRef.current);
+      // Fora de foco, mover o cursor abriria o teclado em alguns celulares.
+      if (document.activeElement === input) {
+        input.setSelectionRange(caretRef.current, caretRef.current);
+      }
+      lastCaretRef.current = caretRef.current;
       caretRef.current = null;
     }
   }, [draft]);
@@ -568,11 +576,31 @@ export default function ChatRoom({
   }
 
   function addEmoji(emoji: string) {
-    setDraft((current) =>
-      current.length + emoji.length > maxTextLength ? current : `${current}${emoji}`,
-    );
+    if (draft.length + emoji.length > maxTextLength) return;
+    const caret = Math.min(lastCaretRef.current ?? draft.length, draft.length);
+    caretRef.current = caret + emoji.length;
+    changeDraft(draft.slice(0, caret) + emoji + draft.slice(caret));
+  }
+
+  function toggleEmojis() {
+    setMention(null);
+    if (emojiOpen) {
+      closeEmojis();
+      return;
+    }
+    // Fecha o teclado do celular para dar espaço à janela.
+    inputRef.current?.blur();
+    setEmojiOpen(true);
+  }
+
+  function closeEmojis() {
     setEmojiOpen(false);
-    inputRef.current?.focus();
+    const input = inputRef.current;
+    if (!input || !window.matchMedia("(hover: hover)").matches) return;
+    // Se a pessoa já clicou em outro lugar, o foco segue para lá.
+    const caret = lastCaretRef.current ?? input.value.length;
+    input.focus();
+    input.setSelectionRange(caret, caret);
   }
 
   const onlineMembers = members
@@ -839,6 +867,13 @@ export default function ChatRoom({
                 sendMessage();
               }}
             >
+              {emojiOpen && (
+                <EmojiPicker
+                  toggleRef={emojiToggleRef}
+                  onPick={addEmoji}
+                  onClose={closeEmojis}
+                />
+              )}
               {activeSuggestion && (
                 <ul className="mention-suggestions" id="mention-suggestions" role="listbox" aria-label="Pessoas para mencionar">
                   {suggestions.map((member) => (
@@ -898,7 +933,11 @@ export default function ChatRoom({
                     setMention(null);
                   }
                 }}
-                onBlur={() => setMention(null)}
+                onBlur={(event) => {
+                  const { selectionStart, value } = event.target;
+                  lastCaretRef.current = selectionStart < value.length ? selectionStart : null;
+                  setMention(null);
+                }}
                 onKeyDown={(event) => {
                   if (!event.nativeEvent.isComposing && handleSuggestionKey(event.key)) {
                     event.preventDefault();
@@ -941,35 +980,21 @@ export default function ChatRoom({
                       <path d="m5 17 4.5-4.5a2 2 0 0 1 2.8 0L17 17l2-2 1.5 1.5" />
                     </svg>
                   </button>
-                  <div className="emoji-wrap">
-                    <button
-                      className={`tool-button emoji-trigger ${emojiOpen ? "tool-active" : ""}`}
-                      type="button"
-                      aria-label="Escolher emoji"
-                      title="Adicionar emoji"
-                      onClick={() => setEmojiOpen((open) => !open)}
-                    >
-                      <svg viewBox="0 0 24 24" aria-hidden="true">
-                        <circle cx="12" cy="12" r="8.5" />
-                        <path d="M8.5 14.2s1.2 2 3.5 2 3.5-2 3.5-2" />
-                        <path d="M9 9.5h.01M15 9.5h.01" />
-                      </svg>
-                    </button>
-                    {emojiOpen && (
-                      <div className="emoji-picker" aria-label="Emojis">
-                        {emojis.map((emoji) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            onClick={() => addEmoji(emoji)}
-                            aria-label={`Adicionar ${emoji}`}
-                          >
-                            {emoji}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                  <button
+                    className={`tool-button ${emojiOpen ? "tool-active" : ""}`}
+                    type="button"
+                    ref={emojiToggleRef}
+                    aria-label="Escolher emoji"
+                    aria-expanded={emojiOpen}
+                    title="Emojis"
+                    onClick={toggleEmojis}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <circle cx="12" cy="12" r="8.5" />
+                      <path d="M8.5 14.2s1.2 2 3.5 2 3.5-2 3.5-2" />
+                      <path d="M9 9.5h.01M15 9.5h.01" />
+                    </svg>
+                  </button>
                   <span className="composer-hint">enter para enviar</span>
                 </div>
                 <button
