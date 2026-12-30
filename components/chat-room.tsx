@@ -19,6 +19,7 @@ import {
   type MentionQuery,
 } from "@/lib/message-text";
 import { playNotificationSound, unlockSound, updateFavicon } from "@/lib/notifications";
+import { prepareImage } from "@/lib/prepare-image";
 import { useDismiss } from "@/lib/use-dismiss";
 
 type ChatSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
@@ -28,6 +29,8 @@ const loadedMessages = 100;
 const sendTimeout = 10_000;
 const emojis = ["😀", "😂", "😍", "🥹", "😎", "🤔", "👋", "❤️", "🔥", "🎉", "🙌", "✨"];
 
+const joinRetryDelay = 4_000;
+const reconnectTimeout = 20_000;
 const typingInterval = 2_000;
 const typingIdle = 3_000;
 const typingExpiry = 6_000;
@@ -72,6 +75,19 @@ function getClientId() {
     window.localStorage.setItem(key, id);
   }
   return id;
+}
+
+/** Junta à lista vinda do servidor o que chegou ao vivo enquanto ela era buscada. */
+function mergeNewer(loaded: ChatMessage[], current: ChatMessage[]) {
+  const lastId = loaded.at(-1)?.id ?? 0;
+  return [...loaded, ...current.filter((message) => message.id > lastId)];
+}
+
+function insertInOrder(messages: ChatMessage[], message: ChatMessage) {
+  const next = messages.findIndex((item) => item.id > message.id);
+  return next === -1
+    ? [...messages, message]
+    : [...messages.slice(0, next), message, ...messages.slice(next)];
 }
 
 interface ChatRoomProps {
@@ -271,24 +287,29 @@ export default function ChatRoom({
 
     const socket: ChatSocket = io({ autoConnect: false });
     socketRef.current = socket;
-    socket.on("connect", () => {
+    let retryTimer: number | undefined;
+    function join() {
       const identity = { name: nameRef.current, clientId: getClientId() };
       socket.emit("chat:join", room, identity, (result) => {
         if (!result.ok) {
           setError(result.error ?? "Não foi possível entrar na sala.");
           setConnected(false);
+          retryTimer = window.setTimeout(() => socket.connected && join(), joinRetryDelay);
           return;
         }
         memberIdRef.current = result.memberId ?? null;
         reportedReadRef.current = 0;
         setMemberId(memberIdRef.current);
-        setMessages(result.messages ?? []);
-        setMentions(result.mentions ?? []);
+        const { messages: loaded = [], mentions: loadedMentions = [] } = result;
+        setMessages((current) => mergeNewer(loaded, current));
+        setMentions((current) => mergeNewer(loadedMentions, current));
         setError("");
         setConnected(true);
       });
-    });
+    }
+    socket.on("connect", join);
     socket.on("disconnect", () => {
+      window.clearTimeout(retryTimer);
       setConnected(false);
       memberIdRef.current = null;
       setMemberId(null);
@@ -311,7 +332,11 @@ export default function ChatRoom({
         message.memberId !== memberIdRef.current &&
         message.mentions.some((item) => item.memberId === memberIdRef.current)
       ) {
-        setMentions((current) => [...current, message].slice(-50));
+        setMentions((current) =>
+          current.some((item) => item.id === message.id)
+            ? current
+            : [...current, message].slice(-50),
+        );
       }
       if (message.memberId !== memberIdRef.current && !isLooking()) {
         setUnseenCount((count) => count + 1);
@@ -322,12 +347,13 @@ export default function ChatRoom({
       setMessages((current) =>
         current.some((item) => item.id === message.id)
           ? current
-          : [...current, message].slice(following ? -loadedMessages : 0),
+          : insertInOrder(current, message).slice(following ? -loadedMessages : 0),
       );
     });
     socket.connect();
 
     return () => {
+      window.clearTimeout(retryTimer);
       typingTimers.forEach((timer) => window.clearTimeout(timer));
       window.clearTimeout(typingIdleTimerRef.current);
       socket.disconnect();
@@ -404,7 +430,7 @@ export default function ChatRoom({
       const { messages: history } = result;
       followRef.current = false;
       setError("");
-      flushSync(() => setMessages(history));
+      flushSync(() => setMessages((current) => mergeNewer(history, current)));
       highlightMessage(messageId);
     });
   }
@@ -470,6 +496,14 @@ export default function ChatRoom({
     deliver(text, replyingTo);
   }
 
+  // Ao abrir a galeria ou a câmera, o celular suspende a página e a conexão cai.
+  async function waitForRoom() {
+    const deadline = Date.now() + reconnectTimeout;
+    while (memberIdRef.current === null && Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 200));
+    }
+  }
+
   async function uploadImage(file: File) {
     const caption = draft.trim();
     const reply = replyingTo;
@@ -480,7 +514,7 @@ export default function ChatRoom({
     setSendingImage(true);
     try {
       const formData = new FormData();
-      formData.append("file", file);
+      formData.append("file", await prepareImage(file), "imagem");
       const response = await fetch("/api/upload", {
         method: "POST",
         body: formData,
@@ -492,6 +526,7 @@ export default function ChatRoom({
       if (!response.ok || !result.imageUrl) {
         throw new Error(result.error);
       }
+      await waitForRoom();
       deliver(caption, reply, result.imageUrl);
     } catch (uploadError) {
       restoreDraft(caption, reply);
@@ -885,7 +920,7 @@ export default function ChatRoom({
                   <input
                     ref={fileRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/gif,image/webp"
+                    accept="image/*"
                     hidden
                     onChange={(event) => {
                       const file = event.target.files?.[0];
@@ -896,7 +931,7 @@ export default function ChatRoom({
                     className="tool-button"
                     type="button"
                     aria-label="Enviar imagem"
-                    title="Enviar imagem (máx. 5 MB)"
+                    title="Enviar imagem"
                     disabled={sendingImage || !connected}
                     onClick={() => fileRef.current?.click()}
                   >

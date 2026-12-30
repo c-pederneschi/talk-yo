@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
-import path from "node:path";
 import { NextResponse } from "next/server";
+import { saveImage } from "@/lib/supabase";
 
 export const runtime = "nodejs";
 
@@ -66,12 +65,10 @@ export async function POST(request: Request) {
     );
   }
 
-  const directory = path.join(process.cwd(), "public", "uploads");
-  await mkdir(directory, { recursive: true });
   const filename = `${randomUUID()}.${format.extension}`;
 
   try {
-    await writeFile(path.join(directory, filename), bytes, { flag: "wx" });
+    await saveImage(filename, bytes, format.mime);
   } catch (error) {
     console.error("Falha ao salvar imagem enviada:", error);
     return NextResponse.json(

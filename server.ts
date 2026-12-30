@@ -4,10 +4,8 @@ import next from "next";
 import { Server } from "socket.io";
 import {
   insertMessage,
-  joinMember,
+  joinRoom,
   listMembers,
-  listMentions,
-  listMessages,
   listMessagesAround,
   markRead,
   renameMember,
@@ -44,6 +42,8 @@ function safeAcknowledge<T>(acknowledge: ((result: T) => void) | undefined) {
 
 async function startServer() {
   await app.prepare();
+  // Falha já na partida se o banco não responde: o Render mantém a versão anterior no ar.
+  await touchMembers([]);
 
   const httpServer = createServer((request, response) => {
     handle(request, response, parse(request.url ?? "/", true));
@@ -66,9 +66,9 @@ async function startServer() {
     return new Set(socketsIn(room).flatMap((socket) => socket.data.memberId ?? []));
   }
 
-  function findMentions(room: string, text: string) {
+  async function findMentions(room: string, text: string) {
     if (!text.includes("@")) return [];
-    const members = listMembers(room, onlineMembers(room));
+    const members = await listMembers(room);
     const mentioned = new Set(
       splitMessageText(text, members.map((member) => member.name)).flatMap((part) =>
         part.type === "mention" ? part.name.toLowerCase() : [],
@@ -79,37 +79,63 @@ async function startServer() {
       .map((member) => ({ memberId: member.id, name: member.name }));
   }
 
-  function broadcastMembers(room: string) {
-    io.to(room).emit("members:update", listMembers(room, onlineMembers(room)));
+  // Várias mudanças seguidas viram um só envio, e um resultado antigo nunca
+  // chega depois de um mais novo.
+  const pendingBroadcasts = new Map<string, "running" | "again">();
+
+  async function broadcastMembers(room: string) {
+    if (pendingBroadcasts.has(room)) {
+      pendingBroadcasts.set(room, "again");
+      return;
+    }
+    try {
+      do {
+        pendingBroadcasts.set(room, "running");
+        const members = await listMembers(room);
+        const online = onlineMembers(room);
+        io.to(room).emit(
+          "members:update",
+          members.map((member) => ({ ...member, online: online.has(member.id) })),
+        );
+      } while (pendingBroadcasts.get(room) === "again");
+    } catch (error) {
+      console.error("Falha ao listar participantes:", error);
+    } finally {
+      pendingBroadcasts.delete(room);
+    }
   }
 
-  function handleLeave(room: string, memberId: number) {
-    try {
-      if (!onlineMembers(room).has(memberId)) {
-        touchMembers([memberId]);
-        io.to(room).emit("chat:typing", memberId, false);
-      }
-      broadcastMembers(room);
-    } catch (error) {
-      console.error("Falha ao registrar saída:", error);
+  async function handleLeave(room: string, memberId: number) {
+    if (!onlineMembers(room).has(memberId)) {
+      io.to(room).emit("chat:typing", memberId, false);
+      await touchMembers([memberId]);
     }
+    void broadcastMembers(room);
   }
 
   // Mantém o "visto por último" correto mesmo se o servidor for encerrado.
   setInterval(() => {
-    try {
-      touchMembers(
-        [...io.sockets.sockets.values()].flatMap((socket) => socket.data.memberId ?? []),
-      );
-    } catch (error) {
+    const online = [...io.sockets.sockets.values()].flatMap(
+      (socket) => socket.data.memberId ?? [],
+    );
+    if (online.length === 0) return;
+    touchMembers(online).catch((error: unknown) => {
       console.error("Falha ao atualizar presença:", error);
-    }
+    });
   }, 60_000).unref();
 
   io.on("connection", (socket) => {
+    // Um evento por vez, na ordem em que chegaram: o banco responde fora de ordem.
+    let queue = Promise.resolve();
+    function enqueue(description: string, task: () => Promise<void>) {
+      queue = queue.then(task).catch((error: unknown) => {
+        console.error(`Falha ao ${description}:`, error);
+      });
+    }
+
     socket.on("chat:join", (room, identity, respond) => {
       const acknowledge = safeAcknowledge(respond);
-      try {
+      enqueue("carregar sala", async () => {
         if (typeof room !== "string" || !isValidRoomSlug(room)) {
           acknowledge({ ok: false, error: "O link desta sala não é válido." });
           return;
@@ -123,70 +149,81 @@ async function startServer() {
 
         const { room: previousRoom, memberId: previousMember } = socket.data;
         if (previousRoom && previousMember && previousRoom !== room) {
-          void socket.leave(previousRoom);
-          handleLeave(previousRoom, previousMember);
+          socket.data = {};
+          await socket.leave(previousRoom);
+          await handleLeave(previousRoom, previousMember);
         }
+
         const clientId =
           typeof identity.clientId === "string" && identity.clientId
             ? identity.clientId.slice(0, 64)
             : socket.id;
-        const memberId = joinMember(room, clientId, name, onlineMembers(room));
-        const messages = listMessages(room);
-        socket.data = { room, name, memberId };
-        void socket.join(room);
-        acknowledge({ ok: true, memberId, messages, mentions: listMentions(memberId) });
-        broadcastMembers(room);
-      } catch (error) {
-        console.error("Falha ao carregar sala:", error);
-        acknowledge({
-          ok: false,
-          error: "Não foi possível entrar nesta sala. Tente novamente.",
-        });
-      }
+        try {
+          // Entra antes de buscar o histórico, para não perder o que chegar no meio.
+          await socket.join(room);
+          const { memberId, messages, mentions } = await joinRoom(
+            room,
+            clientId,
+            name,
+            onlineMembers(room),
+          );
+          if (!socket.connected) return;
+          socket.data = { room, name, memberId };
+          acknowledge({ ok: true, memberId, messages, mentions });
+          void broadcastMembers(room);
+        } catch (error) {
+          if (!socket.data.memberId) void socket.leave(room);
+          acknowledge({
+            ok: false,
+            error: "Não foi possível entrar nesta sala. Tente novamente.",
+          });
+          throw error;
+        }
+      });
     });
 
     socket.on("chat:history", (messageId, respond) => {
       const acknowledge = safeAcknowledge(respond);
-      const { room } = socket.data;
-      try {
-        const messages =
-          room && Number.isSafeInteger(messageId) ? listMessagesAround(room, messageId) : null;
-        acknowledge(
-          messages
-            ? { ok: true, messages }
-            : { ok: false, error: "Essa mensagem não existe mais ou é antiga demais." },
-        );
-      } catch (error) {
-        console.error("Falha ao carregar histórico:", error);
-        acknowledge({ ok: false, error: "Não foi possível carregar a mensagem." });
-      }
+      enqueue("carregar histórico", async () => {
+        const { room } = socket.data;
+        try {
+          const messages =
+            room && Number.isSafeInteger(messageId)
+              ? await listMessagesAround(room, messageId)
+              : null;
+          acknowledge(
+            messages
+              ? { ok: true, messages }
+              : { ok: false, error: "Essa mensagem não existe mais ou é antiga demais." },
+          );
+        } catch (error) {
+          acknowledge({ ok: false, error: "Não foi possível carregar a mensagem." });
+          throw error;
+        }
+      });
     });
 
     socket.on("chat:rename", (newName) => {
-      const name = cleanName(newName);
-      const { room, memberId } = socket.data;
-      if (!name || !room || !memberId || name === socket.data.name) return;
-      try {
-        renameMember(memberId, name);
+      enqueue("trocar apelido", async () => {
+        const name = cleanName(newName);
+        const { room, memberId } = socket.data;
+        if (!name || !room || !memberId || name === socket.data.name) return;
+        await renameMember(memberId, name);
         // As outras abas da mesma pessoa acompanham a troca.
-        for (const peer of socketsIn(room)) {
+        for (const peer of [socket, ...socketsIn(room)]) {
           if (peer.data.memberId === memberId) peer.data.name = name;
         }
-        broadcastMembers(room);
-      } catch (error) {
-        console.error("Falha ao trocar apelido:", error);
-      }
+        void broadcastMembers(room);
+      });
     });
 
     socket.on("chat:read", (messageId) => {
-      const { room, memberId } = socket.data;
-      if (!room || !memberId || !Number.isSafeInteger(messageId)) return;
-      try {
-        const readId = markRead(room, memberId, messageId);
+      enqueue("registrar leitura", async () => {
+        const { room, memberId } = socket.data;
+        if (!room || !memberId || !Number.isSafeInteger(messageId)) return;
+        const readId = await markRead(room, memberId, messageId);
         if (readId !== null) io.to(room).emit("chat:read", memberId, readId);
-      } catch (error) {
-        console.error("Falha ao registrar leitura:", error);
-      }
+      });
     });
 
     socket.on("chat:typing", (typing) => {
@@ -196,49 +233,54 @@ async function startServer() {
     });
 
     socket.on("disconnect", () => {
-      const { room, memberId } = socket.data;
-      if (room && memberId) handleLeave(room, memberId);
+      enqueue("registrar saída", async () => {
+        const { room, memberId } = socket.data;
+        if (room && memberId) await handleLeave(room, memberId);
+      });
     });
 
     socket.on("chat:send", (payload, respond) => {
       const acknowledge = safeAcknowledge(respond);
-      try {
+      enqueue("salvar mensagem", async () => {
         const { room, name, memberId } = socket.data;
         if (!room || !name || !memberId) {
           acknowledge({ ok: false, error: "Entre em uma sala antes de enviar." });
           return;
         }
 
-        const text = payload.text.trim().slice(0, 500);
-        const imageUrl = payload.imageUrl?.trim() || null;
+        try {
+          const text = payload.text.trim().slice(0, 500);
+          const imageUrl = payload.imageUrl?.trim() || null;
 
-        if (!text && !imageUrl) {
-          acknowledge({ ok: false, error: "Escreva uma mensagem para enviar." });
-          return;
+          if (!text && !imageUrl) {
+            acknowledge({ ok: false, error: "Escreva uma mensagem para enviar." });
+            return;
+          }
+
+          if (imageUrl && !/^\/uploads\/[a-f0-9-]+\.(png|jpe?g|gif|webp)$/i.test(imageUrl)) {
+            acknowledge({ ok: false, error: "A imagem enviada não é válida." });
+            return;
+          }
+
+          const message = await insertMessage(room, {
+            memberId,
+            name,
+            // O Postgres não aceita o caractere nulo.
+            text: text.replaceAll("\u0000", ""),
+            imageUrl,
+            replyToId: Number.isSafeInteger(payload.replyToId) ? payload.replyToId! : null,
+            mentions: await findMentions(room, text),
+          });
+          io.to(room).emit("chat:new", message);
+          acknowledge({ ok: true });
+        } catch (error) {
+          acknowledge({
+            ok: false,
+            error: "Não foi possível enviar a mensagem. Tente novamente.",
+          });
+          throw error;
         }
-
-        if (imageUrl && !/^\/uploads\/[a-f0-9-]+\.(png|jpe?g|gif|webp)$/i.test(imageUrl)) {
-          acknowledge({ ok: false, error: "A imagem enviada não é válida." });
-          return;
-        }
-
-        const message = insertMessage(room, {
-          memberId,
-          name,
-          text,
-          imageUrl,
-          replyToId: Number.isSafeInteger(payload.replyToId) ? payload.replyToId! : null,
-          mentions: findMentions(room, text),
-        });
-        io.to(room).emit("chat:new", message);
-        acknowledge({ ok: true });
-      } catch (error) {
-        console.error("Falha ao salvar mensagem:", error);
-        acknowledge({
-          ok: false,
-          error: "Não foi possível enviar a mensagem. Tente novamente.",
-        });
-      }
+      });
     });
   });
 
@@ -249,5 +291,5 @@ async function startServer() {
 
 startServer().catch((error: unknown) => {
   console.error("Não foi possível iniciar o servidor:", error);
-  process.exitCode = 1;
+  process.exit(1);
 });

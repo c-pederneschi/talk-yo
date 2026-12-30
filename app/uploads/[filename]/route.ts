@@ -1,15 +1,14 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { NextResponse } from "next/server";
+import { loadImage } from "@/lib/supabase";
 
 export const runtime = "nodejs";
 
 const imageTypes: Record<string, string> = {
-  ".gif": "image/gif",
-  ".jpeg": "image/jpeg",
-  ".jpg": "image/jpeg",
-  ".png": "image/png",
-  ".webp": "image/webp",
+  gif: "image/gif",
+  jpeg: "image/jpeg",
+  jpg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
 };
 
 export async function GET(
@@ -17,34 +16,21 @@ export async function GET(
   { params }: { params: Promise<{ filename: string }> },
 ) {
   const { filename } = await params;
-  if (!/^[a-f0-9-]+\.(png|jpe?g|gif|webp)$/i.test(filename)) {
-    return new NextResponse(null, { status: 404 });
-  }
+  const extension = /^[a-f0-9-]+\.(png|jpe?g|gif|webp)$/i.exec(filename)?.[1];
+  if (!extension) return new NextResponse(null, { status: 404 });
 
   try {
-    const image = await readFile(
-      path.join(process.cwd(), "public", "uploads", filename),
-    );
-    const contentType = imageTypes[path.extname(filename).toLowerCase()];
+    const image = await loadImage(filename);
+    if (!image) return new NextResponse(null, { status: 404 });
 
-    return new NextResponse(new Uint8Array(image), {
+    return new NextResponse(image.body, {
       headers: {
         "Cache-Control": "public, max-age=31536000, immutable",
-        "Content-Length": String(image.length),
-        "Content-Type": contentType,
+        "Content-Type": imageTypes[extension.toLowerCase()],
         "X-Content-Type-Options": "nosniff",
       },
     });
   } catch (error) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      error.code === "ENOENT"
-    ) {
-      return new NextResponse(null, { status: 404 });
-    }
-
     console.error("Falha ao carregar imagem enviada:", error);
     return NextResponse.json(
       { error: "Não foi possível carregar a imagem." },
