@@ -73,14 +73,35 @@ function readable(color: string, background: string, ratio = 4.5) {
   return limit;
 }
 
+/** Clareia ou escurece a cor até caber um texto confortável por cima. */
+function roomForText(color: string, text: string, ratio = 6.5) {
+  const limit = text === "#ffffff" ? "#000000" : "#ffffff";
+  for (let amount = 0; amount < 1; amount += 0.02) {
+    const candidate = mix(color, limit, amount);
+    if (contrast(candidate, text) >= ratio) return candidate;
+  }
+  return limit;
+}
+
 /** Deriva todas as cores da interface a partir das duas escolhidas. */
 export function buildThemeVariables({ accent, background }: ThemeColors) {
-  const dark = bestTextOn(background) === "#ffffff";
-  const paper = mix(background, "#ffffff", dark ? 0.06 : 0.88);
-  const ink = readable(dark ? "#e8eeea" : "#252c29", paper, 9);
-  const surface = mix(paper, ink, 0.035);
-  const onCanvas = readable(dark ? "#e8eeea" : "#252c29", background, 7);
+  const text = bestTextOn(background);
+  const dark = text === "#ffffff";
+  // De 0 (branco) a 1 (cor viva): quanto da cor de fundo chega aos cartões, às
+  // bolhas e ao texto. Fundos suaves continuam com cartões quase brancos.
+  const strength = 1 - Math.min(...toRgb(background)) / 255;
+  const paper = roomForText(
+    mix(background, "#ffffff", dark ? 0.06 : 0.18 + 0.72 * (1 - strength) ** 1.5),
+    text,
+  );
+  const baseText = mix(dark ? "#f1f5f2" : "#252c29", background, 0.16 * strength);
+  const ink = readable(baseText, paper, 9);
+  const tinted = dark ? paper : mix(paper, background, 0.06 + 0.3 * strength);
+  const surface = mix(tinted, ink, dark ? 0.05 : 0.03 + 0.05 * strength);
+  const onCanvas = readable(baseText, background, 7);
   const accentSoft = mix(paper, accent, 0.14);
+  // Um destaque igual ao cartão deixaria os botões invisíveis.
+  const button = readable(accent, paper, 1.4);
   return {
     "color-scheme": dark ? "dark" : "light",
     "--canvas": background,
@@ -91,15 +112,17 @@ export function buildThemeVariables({ accent, background }: ThemeColors) {
     "--glow": mix(background, accent, 0.1),
     "--paper": paper,
     "--surface": surface,
-    "--line": mix(paper, ink, 0.11),
+    "--line": mix(paper, ink, 0.11 + 0.07 * strength),
     "--ink": ink,
     "--muted": readable(mix(ink, paper, 0.4), surface),
-    "--accent": accent,
-    "--accent-strong": mix(accent, bestTextOn(accent) === "#ffffff" ? "#000000" : "#ffffff", 0.18),
-    "--on-accent": bestTextOn(accent),
+    "--accent": button,
+    "--accent-strong": mix(button, bestTextOn(button) === "#ffffff" ? "#000000" : "#ffffff", 0.18),
+    "--on-accent": bestTextOn(button),
     "--accent-soft": accentSoft,
     "--accent-text": readable(readable(accent, accentSoft), surface),
     "--danger": readable("#c04a4a", paper),
+    "--online": readable("#69ac79", surface, 2),
+    "--read": readable("#1c86d6", surface, 3.5),
   };
 }
 

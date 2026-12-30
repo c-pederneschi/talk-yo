@@ -23,6 +23,8 @@
   --accent-soft: #eaf3e9;
   --accent-text: #2f785b;
   --danger: #b54e4e;
+  --online: #69ac79;
+  --read: #1c86d6;
 }
 
 * { box-sizing: border-box; }
@@ -91,7 +93,7 @@ button { color: inherit; }
 .topbar-right { display: flex; align-items: center; gap: 16px; color: var(--on-canvas-muted); font-size: 16.8px; }
 .online-indicator { display: flex; align-items: center; gap: 7px; font-weight: 600; }
 .status-dot { width: 7px; height: 7px; display: inline-block; border-radius: 50%; background: #c7cec8; }
-.status-dot.is-online { background: #69ac79; box-shadow: 0 0 0 3px rgba(105, 172, 121, .13); }
+.status-dot.is-online { background: var(--online); box-shadow: 0 0 0 3px rgba(105, 172, 121, .13); }
 .topbar-divider { height: 15px; width: 1px; background: var(--accent-soft); }
 .topbar-caption { color: var(--on-canvas-muted); }
 
@@ -127,7 +129,7 @@ button { color: inherit; }
 .room-details { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 2px; }
 .room-details strong { overflow-wrap: anywhere; font-size: 15.6px; font-weight: 700; }
 .room-details small { color: var(--muted); font-size: 13.2px; }
-.room-live-dot { width: 6px; height: 6px; border-radius: 50%; background: #75b786; }
+.room-live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--online); }
 .online-section { display: flex; flex: 1; flex-direction: column; min-height: 0; margin-top: 24px; }
 .online-section .sidebar-label { margin-bottom: 9px; }
 .member-lists { flex: 1; min-height: 0; margin-bottom: 10px; overflow-y: auto; overscroll-behavior: contain; }
@@ -209,7 +211,7 @@ button { color: inherit; }
 .receipt:hover, .reply-button:hover { background: var(--accent-soft); color: var(--accent-text); }
 .receipt svg { width: 19px; height: 12px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .receipt-sent, .receipt-read-some { opacity: .75; }
-.receipt-read-all, .receipt-read-all:hover { color: #1c86d6; color: color-mix(in srgb, #1c9bf0 80%, var(--ink)); }
+.receipt-read-all, .receipt-read-all:hover { color: var(--read); }
 .receipt-read-all svg { stroke-width: 2.4; }
 .receipt-details { display: flex; flex: 1 0 100%; flex-direction: column; order: 1; padding: 0 3px; color: var(--muted); font-size: 13.2px; line-height: 1.45; overflow-wrap: anywhere; }
 .reply-button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6; }

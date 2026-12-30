@@ -33,6 +33,8 @@ export default function ThemePicker() {
 
   useEffect(() => {
     const saved = loadTheme();
+    // As cores guardadas podem ter sido calculadas por uma versão anterior do site.
+    applyTheme(saved);
     setTheme(saved);
     setHsv(hexToHsv(saved.accent));
     setHexDraft(saved.accent);
