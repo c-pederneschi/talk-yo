@@ -12,6 +12,7 @@ import type {
 import EmojiPicker from "@/components/emoji-picker";
 import MentionsBox from "@/components/mentions-box";
 import MessageItem from "@/components/message-item";
+import PendingImage from "@/components/pending-image";
 import ThemePicker from "@/components/theme-picker";
 import { avatarColor, formatDay, formatTime, initials, isSameDay } from "@/lib/format";
 import {
@@ -20,6 +21,7 @@ import {
   type MentionQuery,
 } from "@/lib/message-text";
 import { playNotificationSound, unlockSound, updateFavicon } from "@/lib/notifications";
+import { pastedImage, readClipboardImage } from "@/lib/clipboard";
 import { prepareImage } from "@/lib/prepare-image";
 import { useDismiss } from "@/lib/use-dismiss";
 
@@ -109,6 +111,8 @@ export default function ChatRoom({
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [sendingImage, setSendingImage] = useState(false);
+  const [pendingImage, setPendingImage] = useState<File | null>(null);
+  const [canPasteImage, setCanPasteImage] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [error, setError] = useState("");
   const [previewImage, setPreviewImage] = useState<string | null>(null);
@@ -459,6 +463,39 @@ export default function ChatRoom({
     changeDraft(before + after);
   }
 
+  // Vale na página toda: a pessoa pode colar sem antes tocar no campo de texto.
+  useEffect(() => {
+    // No computador, o Ctrl+V já resolve.
+    setCanPasteImage(
+      !window.matchMedia("(hover: hover)").matches && "read" in (navigator.clipboard ?? {}),
+    );
+    function handlePaste(event: ClipboardEvent) {
+      const target = event.target;
+      const otherField =
+        target !== inputRef.current &&
+        (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement);
+      const image = !otherField && event.clipboardData && pastedImage(event.clipboardData);
+      if (!image) return;
+      event.preventDefault();
+      setPendingImage(image);
+      setError("");
+      if (window.matchMedia("(hover: hover)").matches) inputRef.current?.focus();
+    }
+    document.addEventListener("paste", handlePaste);
+    return () => document.removeEventListener("paste", handlePaste);
+  }, []);
+
+  async function pasteFromClipboard() {
+    setError("");
+    try {
+      const image = await readClipboardImage();
+      if (image) setPendingImage(image);
+      else setError("Não há imagem copiada. Copie uma imagem e tente de novo.");
+    } catch {
+      setError("O navegador não liberou a imagem copiada. Toque em Permitir ou Colar quando ele perguntar.");
+    }
+  }
+
   function toggleSound() {
     const enabled = !soundOn;
     soundOnRef.current = enabled;
@@ -475,7 +512,7 @@ export default function ChatRoom({
     if (!socket?.connected) {
       restoreDraft(text, reply);
       setError("Sem conexão. Tente enviar novamente em instantes.");
-      return;
+      return false;
     }
 
     scrollToBottom();
@@ -489,13 +526,26 @@ export default function ChatRoom({
           setError("");
         }
       });
+    return true;
   }
 
   // O campo é limpo já no envio: evita mensagem duplicada com Enter repetido e
   // não apaga o que for digitado enquanto o servidor responde.
   function sendMessage() {
     const text = draft.trim();
-    if (!text || !connected) return;
+    if (!connected) return;
+    if (pendingImage) {
+      if (sendingImage) return;
+      setMention(null);
+      setEmojiOpen(false);
+      setPendingImage(null);
+      void uploadImage(pendingImage).then((sent) => {
+        // Se outra foi colada durante o envio, ela tem preferência.
+        if (!sent) setPendingImage((current) => current ?? pendingImage);
+      });
+      return;
+    }
+    if (!text) return;
     setDraft("");
     setMention(null);
     setReplyingTo(null);
@@ -512,7 +562,8 @@ export default function ChatRoom({
     }
   }
 
-  async function uploadImage(file: File) {
+  /** Devolve se a imagem foi entregue à sala. */
+  async function uploadImage(file: File): Promise<boolean> {
     const caption = draft.trim();
     const reply = replyingTo;
     setDraft("");
@@ -535,7 +586,7 @@ export default function ChatRoom({
         throw new Error(result.error);
       }
       await waitForRoom();
-      deliver(caption, reply, result.imageUrl);
+      return deliver(caption, reply, result.imageUrl);
     } catch (uploadError) {
       restoreDraft(caption, reply);
       setError(
@@ -544,6 +595,7 @@ export default function ChatRoom({
           uploadError.message) ||
           "Não foi possível enviar a imagem.",
       );
+      return false;
     } finally {
       setSendingImage(false);
       if (fileRef.current) fileRef.current.value = "";
@@ -911,6 +963,12 @@ export default function ChatRoom({
                   </button>
                 </div>
               )}
+              {sendingImage && (
+                <p className="sending-image" role="status">Enviando imagem…</p>
+              )}
+              {pendingImage && (
+                <PendingImage file={pendingImage} onRemove={() => setPendingImage(null)} />
+              )}
               <textarea
                 ref={inputRef}
                 aria-label="Escreva sua mensagem"
@@ -943,7 +1001,10 @@ export default function ChatRoom({
                     event.preventDefault();
                     return;
                   }
-                  if (event.key === "Escape") setReplyingTo(null);
+                  if (event.key === "Escape") {
+                    setReplyingTo(null);
+                    setPendingImage(null);
+                  }
                   if (
                     event.key === "Enter" &&
                     !event.shiftKey &&
@@ -980,6 +1041,22 @@ export default function ChatRoom({
                       <path d="m5 17 4.5-4.5a2 2 0 0 1 2.8 0L17 17l2-2 1.5 1.5" />
                     </svg>
                   </button>
+                  {canPasteImage && (
+                    <button
+                      className="tool-button"
+                      type="button"
+                      aria-label="Colar imagem"
+                      title="Colar imagem copiada"
+                      disabled={!connected}
+                      onClick={() => void pasteFromClipboard()}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M9 5H7a2 2 0 0 0-2 2v11.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+                        <rect x="9" y="3.5" width="6" height="3.5" rx="1.2" />
+                        <path d="M12 10.5v6m-2.5-2.5 2.5 2.5 2.5-2.5" />
+                      </svg>
+                    </button>
+                  )}
                   <button
                     className={`tool-button ${emojiOpen ? "tool-active" : ""}`}
                     type="button"
@@ -1001,7 +1078,7 @@ export default function ChatRoom({
                   className="send-button"
                   type="submit"
                   aria-label="Enviar mensagem"
-                  disabled={!draft.trim() || !connected}
+                  disabled={!connected || (pendingImage ? sendingImage : !draft.trim())}
                 >
                   <span>Enviar</span>
                   <svg viewBox="0 0 20 20" aria-hidden="true">
