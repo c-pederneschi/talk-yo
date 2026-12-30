@@ -4,20 +4,23 @@ import { useEffect, useState, type FormEvent } from "react";
 import ChatRoom from "@/components/chat-room";
 import ThemePicker from "@/components/theme-picker";
 
-// Sugere o apelido mais recente ao abrir uma sala nova, como por um link #sala.
+// O apelido mais recente vale para as salas novas, como as abertas por um link #sala.
 const lastNameKey = "talkyo-last-name";
 
 export default function RoomExperience({ room }: { room: string }) {
   const [nickname, setNickname] = useState("");
-  const [connectedToRoom, setConnectedToRoom] = useState(false);
+  // null: ainda não se sabe se há um apelido salvo, e mostrar o formulário o faria piscar.
+  const [connectedToRoom, setConnectedToRoom] = useState<boolean | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setNickname(
-      window.localStorage.getItem(`talkyo-name:${room}`) ??
-        window.localStorage.getItem(lastNameKey) ??
-        "",
-    );
+    const saved =
+      window.localStorage.getItem(`talkyo-name:${room}`) ||
+      window.localStorage.getItem(lastNameKey) ||
+      "";
+    const name = saved.trim().slice(0, 32);
+    setNickname(name);
+    setConnectedToRoom(name !== "");
   }, [room]);
 
   function joinRoom(event: FormEvent<HTMLFormElement>) {
@@ -28,15 +31,14 @@ export default function RoomExperience({ room }: { room: string }) {
       return;
     }
 
-    window.localStorage.setItem(`talkyo-name:${room}`, name);
-    window.localStorage.setItem(lastNameKey, name);
-    setNickname(name);
+    updateNickname(name);
     setConnectedToRoom(true);
   }
 
   function updateNickname(name: string) {
     setNickname(name);
     window.localStorage.setItem(`talkyo-name:${room}`, name);
+    window.localStorage.setItem(lastNameKey, name);
   }
 
   if (connectedToRoom) {
@@ -48,6 +50,8 @@ export default function RoomExperience({ room }: { room: string }) {
       />
     );
   }
+
+  if (connectedToRoom === null) return <main className="page-shell" aria-busy="true" />;
 
   return (
     <main className="page-shell landing-shell">
