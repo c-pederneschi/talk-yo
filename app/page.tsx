@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import ThemePicker from "@/components/theme-picker";
 import { createRoomSlug } from "@/lib/rooms";
 
 export default function Home() {
@@ -28,7 +29,10 @@ export default function Home() {
           <span className="brand-mark">t</span>
           <span>talkyo<span className="brand-dot">.</span></span>
         </a>
-        <span className="topbar-caption">um espaço só seu</span>
+        <div className="topbar-right">
+          <span className="topbar-caption">um espaço só seu</span>
+          <ThemePicker />
+        </div>
       </header>
 
       <section className="landing-content">

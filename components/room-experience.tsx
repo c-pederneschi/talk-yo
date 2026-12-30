@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import ChatRoom from "@/components/chat-room";
+import ThemePicker from "@/components/theme-picker";
 
 export default function RoomExperience({ room }: { room: string }) {
   const [nickname, setNickname] = useState("");
@@ -47,7 +48,10 @@ export default function RoomExperience({ room }: { room: string }) {
           <span className="brand-mark">t</span>
           <span>talkyo<span className="brand-dot">.</span></span>
         </a>
-        <a className="back-link" href="/">Criar uma sala</a>
+        <div className="topbar-right">
+          <a className="back-link" href="/">Criar uma sala</a>
+          <ThemePicker />
+        </div>
       </header>
 
       <section className="landing-content room-entry">

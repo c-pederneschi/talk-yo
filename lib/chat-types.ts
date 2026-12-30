@@ -1,20 +1,36 @@
-export interface ChatMessage {
+export interface QuotedMessage {
   id: number;
   name: string;
   text: string;
   imageUrl: string | null;
+}
+
+export interface ChatMessage {
+  id: number;
+  /** Autor; nulo em mensagens anteriores à existência de participantes. */
+  memberId: number | null;
+  name: string;
+  text: string;
+  imageUrl: string | null;
   createdAt: string;
+  replyTo: QuotedMessage | null;
 }
 
 export interface NewMessage {
   text: string;
   imageUrl?: string | null;
+  replyToId?: number | null;
 }
 
-export interface OnlineUser {
-  id: string;
+export interface RoomMember {
+  id: number;
   name: string;
-  isYou: boolean;
+  online: boolean;
+  lastSeen: string;
+  /** Última mensagem vista. */
+  lastReadId: number;
+  /** Última mensagem que já existia quando a pessoa entrou pela primeira vez. */
+  joinedAfterId: number;
 }
 
 export interface JoinIdentity {
@@ -24,6 +40,7 @@ export interface JoinIdentity {
 
 export interface JoinAcknowledgement {
   ok: boolean;
+  memberId?: number;
   messages?: ChatMessage[];
   error?: string;
 }
@@ -35,7 +52,9 @@ export interface SendAcknowledgement {
 
 export interface ServerToClientEvents {
   "chat:new": (message: ChatMessage) => void;
-  "presence:update": (users: OnlineUser[]) => void;
+  "chat:read": (memberId: number, messageId: number) => void;
+  "chat:typing": (memberId: number, typing: boolean) => void;
+  "members:update": (members: RoomMember[]) => void;
 }
 
 export interface ClientToServerEvents {
@@ -45,6 +64,8 @@ export interface ClientToServerEvents {
     acknowledge?: (result: JoinAcknowledgement) => void,
   ) => void;
   "chat:rename": (name: string) => void;
+  "chat:read": (messageId: number) => void;
+  "chat:typing": (typing: boolean) => void;
   "chat:send": (
     message: NewMessage,
     acknowledge: (result: SendAcknowledgement) => void,
@@ -54,5 +75,5 @@ export interface ClientToServerEvents {
 export interface ChatSocketData {
   room?: string;
   name?: string;
-  clientId?: string;
+  memberId?: number;
 }

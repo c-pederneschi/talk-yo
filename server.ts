@@ -2,14 +2,20 @@ import { createServer } from "node:http";
 import { parse } from "node:url";
 import next from "next";
 import { Server } from "socket.io";
-import { insertMessage, listMessages } from "./lib/database";
+import {
+  insertMessage,
+  joinMember,
+  listMembers,
+  listMessages,
+  markRead,
+  renameMember,
+  touchMembers,
+} from "./lib/database";
 import type {
   ChatSocketData,
-  ChatMessage,
   ClientToServerEvents,
   ServerToClientEvents,
 } from "./lib/chat-types";
-import { listOnlineUsers, type PresenceMember } from "./lib/presence";
 import { isValidRoomSlug } from "./lib/rooms";
 
 const dev = process.env.NODE_ENV !== "production";
@@ -47,20 +53,42 @@ async function startServer() {
     ChatSocketData
   >(httpServer);
 
-  function broadcastPresence(room: string) {
-    const members: PresenceMember[] = [];
-    for (const socketId of io.sockets.adapter.rooms.get(room) ?? []) {
-      const data = io.sockets.sockets.get(socketId)?.data;
-      if (data?.name) {
-        members.push({ socketId, name: data.name, clientId: data.clientId ?? socketId });
+  function socketsIn(room: string) {
+    return [...(io.sockets.adapter.rooms.get(room) ?? [])].flatMap(
+      (id) => io.sockets.sockets.get(id) ?? [],
+    );
+  }
+
+  function onlineMembers(room: string) {
+    return new Set(socketsIn(room).flatMap((socket) => socket.data.memberId ?? []));
+  }
+
+  function broadcastMembers(room: string) {
+    io.to(room).emit("members:update", listMembers(room, onlineMembers(room)));
+  }
+
+  function handleLeave(room: string, memberId: number) {
+    try {
+      if (!onlineMembers(room).has(memberId)) {
+        touchMembers([memberId]);
+        io.to(room).emit("chat:typing", memberId, false);
       }
-    }
-    for (const member of members) {
-      io.sockets.sockets
-        .get(member.socketId)
-        ?.emit("presence:update", listOnlineUsers(members, member));
+      broadcastMembers(room);
+    } catch (error) {
+      console.error("Falha ao registrar saída:", error);
     }
   }
+
+  // Mantém o "visto por último" correto mesmo se o servidor for encerrado.
+  setInterval(() => {
+    try {
+      touchMembers(
+        [...io.sockets.sockets.values()].flatMap((socket) => socket.data.memberId ?? []),
+      );
+    } catch (error) {
+      console.error("Falha ao atualizar presença:", error);
+    }
+  }, 60_000).unref();
 
   io.on("connection", (socket) => {
     socket.on("chat:join", (room, identity, respond) => {
@@ -77,21 +105,21 @@ async function startServer() {
           return;
         }
 
-        const messages = listMessages(room);
-        const previousRoom = socket.data.room;
-        if (previousRoom && previousRoom !== room) {
+        const { room: previousRoom, memberId: previousMember } = socket.data;
+        if (previousRoom && previousMember && previousRoom !== room) {
           void socket.leave(previousRoom);
-          broadcastPresence(previousRoom);
+          handleLeave(previousRoom, previousMember);
         }
-        socket.data.room = room;
-        socket.data.name = name;
-        socket.data.clientId =
+        const clientId =
           typeof identity.clientId === "string" && identity.clientId
             ? identity.clientId.slice(0, 64)
             : socket.id;
+        const memberId = joinMember(room, clientId, name, onlineMembers(room));
+        const messages = listMessages(room);
+        socket.data = { room, name, memberId };
         void socket.join(room);
-        acknowledge({ ok: true, messages });
-        broadcastPresence(room);
+        acknowledge({ ok: true, memberId, messages });
+        broadcastMembers(room);
       } catch (error) {
         console.error("Falha ao carregar sala:", error);
         acknowledge({
@@ -103,21 +131,47 @@ async function startServer() {
 
     socket.on("chat:rename", (newName) => {
       const name = cleanName(newName);
-      const room = socket.data.room;
-      if (!name || !room || name === socket.data.name) return;
-      socket.data.name = name;
-      broadcastPresence(room);
+      const { room, memberId } = socket.data;
+      if (!name || !room || !memberId || name === socket.data.name) return;
+      try {
+        renameMember(memberId, name);
+        // As outras abas da mesma pessoa acompanham a troca.
+        for (const peer of socketsIn(room)) {
+          if (peer.data.memberId === memberId) peer.data.name = name;
+        }
+        broadcastMembers(room);
+      } catch (error) {
+        console.error("Falha ao trocar apelido:", error);
+      }
+    });
+
+    socket.on("chat:read", (messageId) => {
+      const { room, memberId } = socket.data;
+      if (!room || !memberId || !Number.isSafeInteger(messageId)) return;
+      try {
+        const readId = markRead(room, memberId, messageId);
+        if (readId !== null) io.to(room).emit("chat:read", memberId, readId);
+      } catch (error) {
+        console.error("Falha ao registrar leitura:", error);
+      }
+    });
+
+    socket.on("chat:typing", (typing) => {
+      const { room, memberId } = socket.data;
+      if (!room || !memberId) return;
+      socket.to(room).emit("chat:typing", memberId, typing === true);
     });
 
     socket.on("disconnect", () => {
-      if (socket.data.room) broadcastPresence(socket.data.room);
+      const { room, memberId } = socket.data;
+      if (room && memberId) handleLeave(room, memberId);
     });
 
     socket.on("chat:send", (payload, respond) => {
       const acknowledge = safeAcknowledge(respond);
       try {
-        const { room, name } = socket.data;
-        if (!room || !name) {
+        const { room, name, memberId } = socket.data;
+        if (!room || !name || !memberId) {
           acknowledge({ ok: false, error: "Entre em uma sala antes de enviar." });
           return;
         }
@@ -135,14 +189,13 @@ async function startServer() {
           return;
         }
 
-        const message: ChatMessage = {
-          id: 0,
+        const message = insertMessage(room, {
+          memberId,
           name,
           text,
           imageUrl,
-          createdAt: new Date().toISOString(),
-        };
-        message.id = insertMessage(room, message);
+          replyToId: Number.isSafeInteger(payload.replyToId) ? payload.replyToId! : null,
+        });
         io.to(room).emit("chat:new", message);
         acknowledge({ ok: true });
       } catch (error) {

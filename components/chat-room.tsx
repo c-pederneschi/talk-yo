@@ -5,9 +5,13 @@ import { io, type Socket } from "socket.io-client";
 import type {
   ChatMessage,
   ClientToServerEvents,
-  OnlineUser,
+  RoomMember,
   ServerToClientEvents,
 } from "@/lib/chat-types";
+import MessageItem from "@/components/message-item";
+import ThemePicker from "@/components/theme-picker";
+import { avatarColor, formatDay, formatTime, initials, isSameDay } from "@/lib/format";
+import { playNotificationSound, unlockSound, updateFavicon } from "@/lib/notifications";
 
 type ChatSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -15,29 +19,24 @@ const maxTextLength = 500;
 const sendTimeout = 10_000;
 const emojis = ["😀", "😂", "😍", "🥹", "😎", "🤔", "👋", "❤️", "🔥", "🎉", "🙌", "✨"];
 
-function formatTime(date: string) {
-  return new Intl.DateTimeFormat("pt-BR", {
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(new Date(date));
+const typingInterval = 2_000;
+const typingIdle = 3_000;
+const typingExpiry = 6_000;
+const soundStorageKey = "talkyo-sound";
+
+function isLooking() {
+  return document.visibilityState === "visible" && document.hasFocus();
 }
 
-function formatDay(date: string) {
-  const day = new Date(date);
-  const today = new Date();
-  const yesterday = new Date();
-  yesterday.setDate(today.getDate() - 1);
-  if (day.toDateString() === today.toDateString()) return "hoje";
-  if (day.toDateString() === yesterday.toDateString()) return "ontem";
-  return new Intl.DateTimeFormat("pt-BR", {
-    day: "numeric",
-    month: "long",
-    year: day.getFullYear() === today.getFullYear() ? undefined : "numeric",
-  }).format(day);
+function describeTyping(names: string[]) {
+  if (names.length === 0) return "";
+  if (names.length === 1) return `${names[0]} está digitando`;
+  if (names.length === 2) return `${names[0]} e ${names[1]} estão digitando`;
+  return `${names.length} pessoas estão digitando`;
 }
 
-function isSameDay(a: string, b: string) {
-  return new Date(a).toDateString() === new Date(b).toDateString();
+function describeLastSeen(date: string) {
+  return `visto por último ${formatDay(date)} às ${formatTime(date)}`;
 }
 
 const groupWindow = 5 * 60 * 1000;
@@ -46,17 +45,10 @@ function belongsToGroup(message: ChatMessage, previous?: ChatMessage) {
   return (
     previous !== undefined &&
     previous.name === message.name &&
+    previous.memberId === message.memberId &&
     isSameDay(previous.createdAt, message.createdAt) &&
     Date.parse(message.createdAt) - Date.parse(previous.createdAt) < groupWindow
   );
-}
-
-const avatarColors = ["avatar-green", "avatar-coral", "avatar-purple", "avatar-blue"];
-
-function avatarColor(name: string) {
-  let hash = 0;
-  for (const character of name) hash = (hash * 31 + character.codePointAt(0)!) >>> 0;
-  return avatarColors[hash % avatarColors.length];
 }
 
 // Identifica o navegador, para que várias abas não contem como várias pessoas.
@@ -71,16 +63,6 @@ function getClientId() {
     window.localStorage.setItem(key, id);
   }
   return id;
-}
-
-function initials(name: string) {
-  return name
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => Array.from(part)[0] ?? "")
-    .join("")
-    .toUpperCase();
 }
 
 interface ChatRoomProps {
@@ -105,7 +87,12 @@ export default function ChatRoom({
   const [linkCopied, setLinkCopied] = useState(false);
   const [error, setError] = useState("");
   const [previewImage, setPreviewImage] = useState<string | null>(null);
-  const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
+  const [members, setMembers] = useState<RoomMember[]>([]);
+  const [memberId, setMemberId] = useState<number | null>(null);
+  const [typingIds, setTypingIds] = useState<number[]>([]);
+  const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
+  const [unseenCount, setUnseenCount] = useState(0);
+  const [soundOn, setSoundOn] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const socketRef = useRef<ChatSocket | null>(null);
@@ -113,6 +100,12 @@ export default function ChatRoom({
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const memberIdRef = useRef<number | null>(null);
+  const soundOnRef = useRef(true);
+  const latestIdRef = useRef(0);
+  const reportedReadRef = useRef(0);
+  const typingSentAtRef = useRef(0);
+  const typingIdleTimerRef = useRef<number | undefined>(undefined);
   const lastScrollRef = useRef({ top: 0, height: 0, view: 0 });
   const sidebarRef = useRef<HTMLElement>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
@@ -120,12 +113,29 @@ export default function ChatRoom({
   const fileRef = useRef<HTMLInputElement>(null);
   const previewDialogRef = useRef<HTMLDialogElement>(null);
 
+  // Só conta como lida a mensagem que a pessoa tem mesmo diante dos olhos.
+  const reportRead = useCallback(() => {
+    const socket = socketRef.current;
+    if (
+      !socket?.connected ||
+      memberIdRef.current === null ||
+      !followRef.current ||
+      !isLooking() ||
+      latestIdRef.current <= reportedReadRef.current
+    ) {
+      return;
+    }
+    reportedReadRef.current = latestIdRef.current;
+    socket.emit("chat:read", latestIdRef.current);
+  }, []);
+
   const scrollToBottom = useCallback(() => {
     followRef.current = true;
     setUnreadCount(0);
     const list = listRef.current;
     if (list) list.scrollTop = list.scrollHeight;
-  }, []);
+    reportRead();
+  }, [reportRead]);
 
   // Só deixa de acompanhar a conversa quando a pessoa rola para cima. Se o
   // tamanho mudou junto (mensagens ou imagens chegando), foi o navegador que
@@ -144,6 +154,7 @@ export default function ChatRoom({
     if (distance < 60) {
       followRef.current = true;
       setUnreadCount(0);
+      reportRead();
     } else if (
       current.top < last.top &&
       current.height === last.height &&
@@ -196,6 +207,71 @@ export default function ChatRoom({
   }, [sidebarOpen]);
 
   useEffect(() => {
+    latestIdRef.current = messages.at(-1)?.id ?? 0;
+    reportRead();
+  }, [messages, memberId, reportRead]);
+
+  useEffect(() => {
+    function handleAttention() {
+      if (!isLooking()) return;
+      setUnseenCount(0);
+      reportRead();
+    }
+    window.addEventListener("focus", handleAttention);
+    document.addEventListener("visibilitychange", handleAttention);
+    document.addEventListener("pointerdown", unlockSound);
+    document.addEventListener("keydown", unlockSound);
+    unlockSound();
+    return () => {
+      window.removeEventListener("focus", handleAttention);
+      document.removeEventListener("visibilitychange", handleAttention);
+      document.removeEventListener("pointerdown", unlockSound);
+      document.removeEventListener("keydown", unlockSound);
+    };
+  }, [reportRead]);
+
+  useEffect(() => {
+    const enabled = window.localStorage.getItem(soundStorageKey) !== "off";
+    soundOnRef.current = enabled;
+    setSoundOn(enabled);
+  }, []);
+
+  useEffect(() => {
+    if (unseenCount === 0) return;
+    const title = document.title;
+    document.title = `(${unseenCount}) ${unseenCount === 1 ? "nova mensagem" : "novas mensagens"} — talkyo`;
+    updateFavicon(unseenCount);
+    return () => {
+      document.title = title;
+      updateFavicon(0);
+    };
+  }, [unseenCount]);
+
+  // Outra aba da mesma pessoa pode ter trocado o apelido.
+  useEffect(() => {
+    const ownName = members.find((member) => member.id === memberId)?.name;
+    if (!ownName || ownName === nameRef.current) return;
+    nameRef.current = ownName;
+    setName(ownName);
+    onNameChange(ownName);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [members, memberId]);
+
+  useEffect(() => {
+    const typingTimers = new Map<number, number>();
+    function setTyping(id: number, typing: boolean) {
+      window.clearTimeout(typingTimers.get(id));
+      typingTimers.delete(id);
+      if (typing) {
+        // Se a pessoa cair no meio da digitação, o aviso some sozinho.
+        typingTimers.set(id, window.setTimeout(() => setTyping(id, false), typingExpiry));
+      }
+      setTypingIds((current) => {
+        if (current.includes(id) === typing) return current;
+        return typing ? [...current, id] : current.filter((item) => item !== id);
+      });
+    }
+
     const socket: ChatSocket = io({ autoConnect: false });
     socketRef.current = socket;
     socket.on("connect", () => {
@@ -206,6 +282,9 @@ export default function ChatRoom({
           setConnected(false);
           return;
         }
+        memberIdRef.current = result.memberId ?? null;
+        reportedReadRef.current = 0;
+        setMemberId(memberIdRef.current);
         setMessages(result.messages ?? []);
         setError("");
         setConnected(true);
@@ -213,11 +292,27 @@ export default function ChatRoom({
     });
     socket.on("disconnect", () => {
       setConnected(false);
-      setOnlineUsers([]);
+      memberIdRef.current = null;
+      setMemberId(null);
+      setMembers([]);
+      for (const id of [...typingTimers.keys()]) setTyping(id, false);
     });
-    socket.on("presence:update", setOnlineUsers);
+    socket.on("members:update", setMembers);
+    socket.on("chat:read", (readerId, messageId) => {
+      setMembers((current) =>
+        current.map((member) =>
+          member.id === readerId ? { ...member, lastReadId: messageId } : member,
+        ),
+      );
+    });
+    socket.on("chat:typing", setTyping);
     socket.on("chat:new", (message) => {
+      if (message.memberId !== null) setTyping(message.memberId, false);
       if (!followRef.current) setUnreadCount((count) => count + 1);
+      if (message.memberId !== memberIdRef.current && !isLooking()) {
+        setUnseenCount((count) => count + 1);
+        if (soundOnRef.current) playNotificationSound();
+      }
       setMessages((current) =>
         current.some((item) => item.id === message.id)
           ? current
@@ -227,6 +322,8 @@ export default function ChatRoom({
     socket.connect();
 
     return () => {
+      typingTimers.forEach((timer) => window.clearTimeout(timer));
+      window.clearTimeout(typingIdleTimerRef.current);
       socket.disconnect();
       socketRef.current = null;
     };
@@ -240,17 +337,68 @@ export default function ChatRoom({
     else if (!previewImage && dialog.open) dialog.close();
   }, [previewImage]);
 
-  function restoreDraft(text: string) {
+  function stopTyping() {
+    window.clearTimeout(typingIdleTimerRef.current);
+    if (typingSentAtRef.current === 0) return;
+    typingSentAtRef.current = 0;
+    if (socketRef.current?.connected) socketRef.current.emit("chat:typing", false);
+  }
+
+  function changeDraft(text: string) {
+    setDraft(text);
+    if (!text.trim()) {
+      stopTyping();
+      return;
+    }
+    if (socketRef.current?.connected && Date.now() - typingSentAtRef.current > typingInterval) {
+      typingSentAtRef.current = Date.now();
+      socketRef.current.emit("chat:typing", true);
+    }
+    window.clearTimeout(typingIdleTimerRef.current);
+    typingIdleTimerRef.current = window.setTimeout(stopTyping, typingIdle);
+  }
+
+  function restoreDraft(text: string, reply: ChatMessage | null) {
+    setReplyingTo((current) => current ?? reply);
     if (!text) return;
     setDraft((current) =>
       (current ? `${text} ${current}` : text).slice(0, maxTextLength),
     );
   }
 
-  function deliver(text: string, imageUrl?: string) {
+  function startReply(message: ChatMessage) {
+    setReplyingTo(message);
+    inputRef.current?.focus();
+  }
+
+  function showQuoted(messageId: number) {
+    const element = document.getElementById(`message-${messageId}`);
+    if (!element) {
+      setError("A mensagem original é antiga e não está mais carregada.");
+      return;
+    }
+    followRef.current = false;
+    element.scrollIntoView({ block: "center" });
+    element.classList.remove("message-highlight");
+    void element.offsetWidth; // Reinicia a animação em toques seguidos.
+    element.classList.add("message-highlight");
+  }
+
+  function toggleSound() {
+    const enabled = !soundOn;
+    soundOnRef.current = enabled;
+    setSoundOn(enabled);
+    window.localStorage.setItem(soundStorageKey, enabled ? "on" : "off");
+    if (enabled) {
+      unlockSound();
+      playNotificationSound();
+    }
+  }
+
+  function deliver(text: string, reply: ChatMessage | null, imageUrl?: string) {
     const socket = socketRef.current;
     if (!socket?.connected) {
-      restoreDraft(text);
+      restoreDraft(text, reply);
       setError("Sem conexão. Tente enviar novamente em instantes.");
       return;
     }
@@ -258,9 +406,9 @@ export default function ChatRoom({
     scrollToBottom();
     socket
       .timeout(sendTimeout)
-      .emit("chat:send", { text, imageUrl }, (timeoutError, result) => {
+      .emit("chat:send", { text, imageUrl, replyToId: reply?.id }, (timeoutError, result) => {
         if (timeoutError || !result.ok) {
-          restoreDraft(text);
+          restoreDraft(text, reply);
           setError(result?.error ?? "Não foi possível confirmar o envio. Tente novamente.");
         } else {
           setError("");
@@ -274,13 +422,18 @@ export default function ChatRoom({
     const text = draft.trim();
     if (!text || !connected) return;
     setDraft("");
+    setReplyingTo(null);
     setEmojiOpen(false);
-    deliver(text);
+    stopTyping();
+    deliver(text, replyingTo);
   }
 
   async function uploadImage(file: File) {
     const caption = draft.trim();
+    const reply = replyingTo;
     setDraft("");
+    setReplyingTo(null);
+    stopTyping();
     setError("");
     setSendingImage(true);
     try {
@@ -297,9 +450,9 @@ export default function ChatRoom({
       if (!response.ok || !result.imageUrl) {
         throw new Error(result.error);
       }
-      deliver(caption, result.imageUrl);
+      deliver(caption, reply, result.imageUrl);
     } catch (uploadError) {
-      restoreDraft(caption);
+      restoreDraft(caption, reply);
       setError(
         (uploadError instanceof Error &&
           !(uploadError instanceof TypeError) &&
@@ -345,7 +498,39 @@ export default function ChatRoom({
     inputRef.current?.focus();
   }
 
-  const onlineLabel = connected ? `${onlineUsers.length} online` : "reconectando";
+  const onlineMembers = members
+    .filter((member) => member.online)
+    .sort(
+      (a, b) =>
+        Number(b.id === memberId) - Number(a.id === memberId) ||
+        a.name.localeCompare(b.name, "pt-BR"),
+    );
+  const offlineMembers = members.filter((member) => !member.online);
+  const onlineLabel = connected ? `${onlineMembers.length} online` : "reconectando";
+  const typingLabel = describeTyping(
+    onlineMembers
+      .filter((member) => member.id !== memberId && typingIds.includes(member.id))
+      .map((member) => member.name),
+  );
+
+  function renderMember(member: RoomMember) {
+    const typing = member.online && member.id !== memberId && typingIds.includes(member.id);
+    return (
+      <li key={member.id} className={member.online ? "" : "is-offline"}>
+        <span className={`avatar ${avatarColor(member.name)}`} aria-hidden="true">
+          {initials(member.name)}
+          <span className={`status-dot ${member.online ? "is-online" : ""}`} />
+        </span>
+        <span className="member-copy">
+          <span className="online-name" title={member.name}>{member.name}</span>
+          <small className={typing ? "member-typing" : ""}>
+            {typing ? "digitando…" : member.online ? "online" : describeLastSeen(member.lastSeen)}
+          </small>
+        </span>
+        {member.id === memberId && <small className="member-you">você</small>}
+      </li>
+    );
+  }
 
   return (
     <main className="page-shell chat-shell">
@@ -361,6 +546,20 @@ export default function ChatRoom({
           </span>
           <span className="topbar-divider" />
           <span className="topbar-caption">feito para conversar</span>
+          <button
+            className="topbar-button"
+            type="button"
+            title={soundOn ? "Desativar som das notificações" : "Ativar som das notificações"}
+            aria-label="Som das notificações"
+            aria-pressed={soundOn}
+            onClick={toggleSound}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6.5 10a5.5 5.5 0 0 1 11 0c0 5 2 6 2 6h-15s2-1 2-6M10 19.5a2.2 2.2 0 0 0 4 0" />
+              {!soundOn && <path d="m4 4 16 16" />}
+            </svg>
+          </button>
+          <ThemePicker />
         </div>
       </header>
 
@@ -380,22 +579,25 @@ export default function ChatRoom({
             <span className="room-live-dot" />
           </div>
           <div className="online-section">
-            <h2 className="sidebar-label" id="online-heading">
-              ONLINE AGORA{connected ? ` · ${onlineUsers.length}` : ""}
-            </h2>
             {connected ? (
-              <ul className="online-list" aria-labelledby="online-heading">
-                {onlineUsers.map((user) => (
-                  <li key={user.id}>
-                    <span className={`avatar ${avatarColor(user.name)}`} aria-hidden="true">
-                      {initials(user.name)}
-                      <span className="status-dot is-online" />
-                    </span>
-                    <span className="online-name" title={user.name}>{user.name}</span>
-                    {user.isYou && <small>você</small>}
-                  </li>
-                ))}
-              </ul>
+              <div className="member-lists">
+                <h2 className="sidebar-label" id="online-heading">
+                  ONLINE AGORA · {onlineMembers.length}
+                </h2>
+                <ul className="online-list" aria-labelledby="online-heading">
+                  {onlineMembers.map(renderMember)}
+                </ul>
+                {offlineMembers.length > 0 && (
+                  <>
+                    <h2 className="sidebar-label" id="offline-heading">
+                      OFFLINE · {offlineMembers.length}
+                    </h2>
+                    <ul className="online-list" aria-labelledby="offline-heading">
+                      {offlineMembers.map(renderMember)}
+                    </ul>
+                  </>
+                )}
+              </div>
             ) : (
               <p className="online-offline">Reconectando…</p>
             )}
@@ -490,37 +692,15 @@ export default function ChatRoom({
                         {newDay && (
                           <div className="date-divider"><span>{formatDay(message.createdAt)}</span></div>
                         )}
-                        <article className={`message ${grouped ? "message-grouped" : ""}`}>
-                          {grouped ? (
-                            <span className="avatar-spacer" />
-                          ) : (
-                            <span className={`avatar ${avatarColor(message.name)}`}>
-                              {initials(message.name)}
-                            </span>
-                          )}
-                          <div className="message-content">
-                            {!grouped && (
-                              <div className="message-meta">
-                                <strong>{message.name}</strong>
-                                <time>{formatTime(message.createdAt)}</time>
-                              </div>
-                            )}
-                            <div className="message-bubble">
-                              {message.text && <p>{message.text}</p>}
-                              {message.imageUrl && (
-                                <button
-                                  className="image-preview-button"
-                                  type="button"
-                                  onClick={() => setPreviewImage(message.imageUrl)}
-                                  aria-label="Ampliar imagem compartilhada"
-                                >
-                                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                                  <img src={message.imageUrl} alt="Imagem compartilhada no chat" />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </article>
+                        <MessageItem
+                          message={message}
+                          grouped={grouped}
+                          isOwn={memberId !== null && message.memberId === memberId}
+                          members={members}
+                          onReply={startReply}
+                          onOpenImage={setPreviewImage}
+                          onShowQuoted={showQuoted}
+                        />
                       </Fragment>
                     );
                   })
@@ -535,6 +715,14 @@ export default function ChatRoom({
           </div>
 
           <div className="composer-area">
+            <p className="typing-line" role="status">
+              {typingLabel && (
+                <>
+                  <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
+                  <span>{typingLabel}</span>
+                </>
+              )}
+            </p>
             {error && <p className="error-message" role="alert">{error}</p>}
             {!connected && (
               <p className="connection-hint">Reconectando ao chat…</p>
@@ -546,6 +734,21 @@ export default function ChatRoom({
                 sendMessage();
               }}
             >
+              {replyingTo && (
+                <div className="reply-preview">
+                  <span className="reply-preview-copy">
+                    <strong>Respondendo a {replyingTo.name}</strong>
+                    <span>{replyingTo.text || "Imagem"}</span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Cancelar resposta"
+                    onClick={() => setReplyingTo(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
               <textarea
                 ref={inputRef}
                 aria-label="Escreva sua mensagem"
@@ -553,8 +756,9 @@ export default function ChatRoom({
                 rows={1}
                 maxLength={maxTextLength}
                 value={draft}
-                onChange={(event) => setDraft(event.target.value)}
+                onChange={(event) => changeDraft(event.target.value)}
                 onKeyDown={(event) => {
+                  if (event.key === "Escape") setReplyingTo(null);
                   if (
                     event.key === "Enter" &&
                     !event.shiftKey &&
