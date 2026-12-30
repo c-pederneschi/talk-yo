@@ -4,13 +4,20 @@ import { useEffect, useState, type FormEvent } from "react";
 import ChatRoom from "@/components/chat-room";
 import ThemePicker from "@/components/theme-picker";
 
+// Sugere o apelido mais recente ao abrir uma sala nova, como por um link #sala.
+const lastNameKey = "talkyo-last-name";
+
 export default function RoomExperience({ room }: { room: string }) {
   const [nickname, setNickname] = useState("");
   const [connectedToRoom, setConnectedToRoom] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setNickname(window.localStorage.getItem(`talkyo-name:${room}`) ?? "");
+    setNickname(
+      window.localStorage.getItem(`talkyo-name:${room}`) ??
+        window.localStorage.getItem(lastNameKey) ??
+        "",
+    );
   }, [room]);
 
   function joinRoom(event: FormEvent<HTMLFormElement>) {
@@ -22,6 +29,7 @@ export default function RoomExperience({ room }: { room: string }) {
     }
 
     window.localStorage.setItem(`talkyo-name:${room}`, name);
+    window.localStorage.setItem(lastNameKey, name);
     setNickname(name);
     setConnectedToRoom(true);
   }

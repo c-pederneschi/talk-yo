@@ -1,17 +1,50 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import type { ChatMessage, RoomMember } from "@/lib/chat-types";
 import { avatarColor, formatTime, initials } from "@/lib/format";
+import { splitMessageText } from "@/lib/message-text";
 
 interface MessageItemProps {
   message: ChatMessage;
   grouped: boolean;
   isOwn: boolean;
+  viewerId: number | null;
   members: RoomMember[];
   onReply: (message: ChatMessage) => void;
   onOpenImage: (imageUrl: string) => void;
   onShowQuoted: (messageId: number) => void;
+}
+
+function MessageText({ message, viewerId }: { message: ChatMessage; viewerId: number | null }) {
+  const { mentions } = message;
+  return (
+    <p>
+      {splitMessageText(message.text, mentions.map((mention) => mention.name)).map(
+        (part, index) => {
+          if (part.type === "text") return part.text;
+          if (part.type === "room") {
+            return (
+              <Link key={index} className="room-link" href={`/${part.room}`} prefetch={false}>
+                {part.text}
+              </Link>
+            );
+          }
+          const isViewer = mentions.some(
+            (mention) =>
+              mention.memberId === viewerId &&
+              mention.name.toLowerCase() === part.name.toLowerCase(),
+          );
+          return (
+            <span key={index} className={`mention ${isViewer ? "mention-you" : ""}`}>
+              {part.text}
+            </span>
+          );
+        },
+      )}
+    </p>
+  );
 }
 
 function ReadReceipt({ message, members }: { message: ChatMessage; members: RoomMember[] }) {
@@ -61,6 +94,7 @@ export default function MessageItem({
   message,
   grouped,
   isOwn,
+  viewerId,
   members,
   onReply,
   onOpenImage,
@@ -98,7 +132,7 @@ export default function MessageItem({
                 <span>{replyTo.text || "Imagem"}</span>
               </button>
             )}
-            {message.text && <p>{message.text}</p>}
+            {message.text && <MessageText message={message} viewerId={viewerId} />}
             {message.imageUrl && (
               <button
                 className="image-preview-button"

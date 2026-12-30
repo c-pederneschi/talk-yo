@@ -6,7 +6,9 @@ import {
   insertMessage,
   joinMember,
   listMembers,
+  listMentions,
   listMessages,
+  listMessagesAround,
   markRead,
   renameMember,
   touchMembers,
@@ -16,6 +18,7 @@ import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from "./lib/chat-types";
+import { splitMessageText } from "./lib/message-text";
 import { isValidRoomSlug } from "./lib/rooms";
 
 const dev = process.env.NODE_ENV !== "production";
@@ -61,6 +64,19 @@ async function startServer() {
 
   function onlineMembers(room: string) {
     return new Set(socketsIn(room).flatMap((socket) => socket.data.memberId ?? []));
+  }
+
+  function findMentions(room: string, text: string) {
+    if (!text.includes("@")) return [];
+    const members = listMembers(room, onlineMembers(room));
+    const mentioned = new Set(
+      splitMessageText(text, members.map((member) => member.name)).flatMap((part) =>
+        part.type === "mention" ? part.name.toLowerCase() : [],
+      ),
+    );
+    return members
+      .filter((member) => mentioned.has(member.name.toLowerCase()))
+      .map((member) => ({ memberId: member.id, name: member.name }));
   }
 
   function broadcastMembers(room: string) {
@@ -118,7 +134,7 @@ async function startServer() {
         const messages = listMessages(room);
         socket.data = { room, name, memberId };
         void socket.join(room);
-        acknowledge({ ok: true, memberId, messages });
+        acknowledge({ ok: true, memberId, messages, mentions: listMentions(memberId) });
         broadcastMembers(room);
       } catch (error) {
         console.error("Falha ao carregar sala:", error);
@@ -126,6 +142,23 @@ async function startServer() {
           ok: false,
           error: "Não foi possível entrar nesta sala. Tente novamente.",
         });
+      }
+    });
+
+    socket.on("chat:history", (messageId, respond) => {
+      const acknowledge = safeAcknowledge(respond);
+      const { room } = socket.data;
+      try {
+        const messages =
+          room && Number.isSafeInteger(messageId) ? listMessagesAround(room, messageId) : null;
+        acknowledge(
+          messages
+            ? { ok: true, messages }
+            : { ok: false, error: "Essa mensagem não existe mais ou é antiga demais." },
+        );
+      } catch (error) {
+        console.error("Falha ao carregar histórico:", error);
+        acknowledge({ ok: false, error: "Não foi possível carregar a mensagem." });
       }
     });
 
@@ -195,6 +228,7 @@ async function startServer() {
           text,
           imageUrl,
           replyToId: Number.isSafeInteger(payload.replyToId) ? payload.replyToId! : null,
+          mentions: findMentions(room, text),
         });
         io.to(room).emit("chat:new", message);
         acknowledge({ ok: true });

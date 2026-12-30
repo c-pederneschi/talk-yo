@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import type { ChatMessage, RoomMember } from "./chat-types";
+import type { ChatMessage, Mention, RoomMember } from "./chat-types";
 
 let database: Database.Database | undefined;
 
@@ -47,6 +47,13 @@ function getDatabase() {
         joined_after_id INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS members_room_client ON members(room, client_id);
+      CREATE TABLE IF NOT EXISTS mentions (
+        member_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        PRIMARY KEY (member_id, message_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS mentions_message ON mentions(message_id);
     `);
     database.exec("CREATE INDEX IF NOT EXISTS messages_room_id ON messages(room, id)");
   }
@@ -57,11 +64,14 @@ function getDatabase() {
 const messageQuery = `
   SELECT m.id, m.member_id AS memberId, m.name, m.text, m.image_url AS imageUrl,
          m.created_at AS createdAt, q.id AS quotedId, q.name AS quotedName,
-         q.text AS quotedText, q.image_url AS quotedImageUrl
+         q.text AS quotedText, q.image_url AS quotedImageUrl,
+         (SELECT json_group_array(json_object('memberId', member_id, 'name', name))
+          FROM mentions WHERE message_id = m.id) AS mentions
   FROM messages m
   LEFT JOIN messages q ON q.id = m.reply_to AND q.room = m.room`;
 
-interface MessageRow extends Omit<ChatMessage, "replyTo"> {
+interface MessageRow extends Omit<ChatMessage, "replyTo" | "mentions"> {
+  mentions: string;
   quotedId: number | null;
   quotedName: string;
   quotedText: string;
@@ -69,9 +79,10 @@ interface MessageRow extends Omit<ChatMessage, "replyTo"> {
 }
 
 function toMessage(row: MessageRow): ChatMessage {
-  const { quotedId, quotedName, quotedText, quotedImageUrl, ...message } = row;
+  const { quotedId, quotedName, quotedText, quotedImageUrl, mentions, ...message } = row;
   return {
     ...message,
+    mentions: JSON.parse(mentions) as Mention[],
     replyTo:
       quotedId === null
         ? null
@@ -92,6 +103,41 @@ export function listMessages(room: string): ChatMessage[] {
   return rows.reverse().map(toMessage);
 }
 
+const historyLimit = 500;
+const historyContext = 20;
+
+/**
+ * Tudo que há entre pouco antes da mensagem e o momento atual; null se ela não
+ * existe na sala ou está distante demais para carregar.
+ */
+export function listMessagesAround(room: string, messageId: number): ChatMessage[] | null {
+  const position = getDatabase()
+    .prepare(
+      `SELECT (SELECT COUNT(*) FROM messages WHERE room = @room AND id >= @messageId)
+       WHERE EXISTS (SELECT 1 FROM messages WHERE room = @room AND id = @messageId)`,
+    )
+    .pluck()
+    .get({ room, messageId }) as number | undefined;
+  if (position === undefined || position > historyLimit) return null;
+
+  const rows = getDatabase()
+    .prepare(`${messageQuery} WHERE m.room = ? ORDER BY m.id DESC LIMIT ?`)
+    .all(room, position + historyContext) as MessageRow[];
+  return rows.reverse().map(toMessage);
+}
+
+export function listMentions(memberId: number): ChatMessage[] {
+  const rows = getDatabase()
+    .prepare(
+      `${messageQuery}
+       JOIN mentions mine ON mine.message_id = m.id AND mine.member_id = ?
+       WHERE m.member_id IS NOT mine.member_id
+       ORDER BY m.id DESC LIMIT 50`,
+    )
+    .all(memberId) as MessageRow[];
+  return rows.reverse().map(toMessage);
+}
+
 export function insertMessage(
   room: string,
   message: {
@@ -100,25 +146,36 @@ export function insertMessage(
     text: string;
     imageUrl: string | null;
     replyToId: number | null;
+    mentions: Mention[];
   },
 ): ChatMessage {
-  const { lastInsertRowid } = getDatabase()
-    .prepare(
-      `INSERT INTO messages (room, member_id, name, text, image_url, reply_to, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      room,
-      message.memberId,
-      message.name,
-      message.text,
-      message.imageUrl,
-      message.replyToId,
-      new Date().toISOString(),
+  const database = getDatabase();
+  const messageId = database.transaction(() => {
+    const { lastInsertRowid } = database
+      .prepare(
+        `INSERT INTO messages (room, member_id, name, text, image_url, reply_to, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        room,
+        message.memberId,
+        message.name,
+        message.text,
+        message.imageUrl,
+        message.replyToId,
+        new Date().toISOString(),
+      );
+    const insertMention = database.prepare(
+      "INSERT OR IGNORE INTO mentions (member_id, message_id, name) VALUES (?, ?, ?)",
     );
+    for (const mention of message.mentions) {
+      insertMention.run(mention.memberId, lastInsertRowid, mention.name);
+    }
+    return lastInsertRowid;
+  })();
 
   return toMessage(
-    getDatabase().prepare(`${messageQuery} WHERE m.id = ?`).get(lastInsertRowid) as MessageRow,
+    database.prepare(`${messageQuery} WHERE m.id = ?`).get(messageId) as MessageRow,
   );
 }
 

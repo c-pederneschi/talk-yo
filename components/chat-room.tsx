@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { io, type Socket } from "socket.io-client";
 import type {
   ChatMessage,
@@ -8,14 +9,22 @@ import type {
   RoomMember,
   ServerToClientEvents,
 } from "@/lib/chat-types";
+import MentionsBox from "@/components/mentions-box";
 import MessageItem from "@/components/message-item";
 import ThemePicker from "@/components/theme-picker";
 import { avatarColor, formatDay, formatTime, initials, isSameDay } from "@/lib/format";
+import {
+  findMentionQuery,
+  matchesMentionQuery,
+  type MentionQuery,
+} from "@/lib/message-text";
 import { playNotificationSound, unlockSound, updateFavicon } from "@/lib/notifications";
+import { useDismiss } from "@/lib/use-dismiss";
 
 type ChatSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
 const maxTextLength = 500;
+const loadedMessages = 100;
 const sendTimeout = 10_000;
 const emojis = ["😀", "😂", "😍", "🥹", "😎", "🤔", "👋", "❤️", "🔥", "🎉", "🙌", "✨"];
 
@@ -91,6 +100,9 @@ export default function ChatRoom({
   const [memberId, setMemberId] = useState<number | null>(null);
   const [typingIds, setTypingIds] = useState<number[]>([]);
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
+  const [mentions, setMentions] = useState<ChatMessage[]>([]);
+  const [mention, setMention] = useState<MentionQuery | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
   const [unseenCount, setUnseenCount] = useState(0);
   const [soundOn, setSoundOn] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -100,6 +112,7 @@ export default function ChatRoom({
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const caretRef = useRef<number | null>(null);
   const memberIdRef = useRef<number | null>(null);
   const soundOnRef = useRef(true);
   const latestIdRef = useRef(0);
@@ -182,29 +195,13 @@ export default function ChatRoom({
     if (!input) return;
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+    if (caretRef.current !== null) {
+      input.setSelectionRange(caretRef.current, caretRef.current);
+      caretRef.current = null;
+    }
   }, [draft]);
 
-  useEffect(() => {
-    if (!sidebarOpen) return;
-    function closeOnOutsidePress(event: PointerEvent) {
-      const target = event.target as Node;
-      if (
-        !sidebarRef.current?.contains(target) &&
-        !sidebarToggleRef.current?.contains(target)
-      ) {
-        setSidebarOpen(false);
-      }
-    }
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape") setSidebarOpen(false);
-    }
-    document.addEventListener("pointerdown", closeOnOutsidePress);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsidePress);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [sidebarOpen]);
+  useDismiss(sidebarOpen, () => setSidebarOpen(false), sidebarRef, sidebarToggleRef);
 
   useEffect(() => {
     latestIdRef.current = messages.at(-1)?.id ?? 0;
@@ -286,6 +283,7 @@ export default function ChatRoom({
         reportedReadRef.current = 0;
         setMemberId(memberIdRef.current);
         setMessages(result.messages ?? []);
+        setMentions(result.mentions ?? []);
         setError("");
         setConnected(true);
       });
@@ -309,14 +307,22 @@ export default function ChatRoom({
     socket.on("chat:new", (message) => {
       if (message.memberId !== null) setTyping(message.memberId, false);
       if (!followRef.current) setUnreadCount((count) => count + 1);
+      if (
+        message.memberId !== memberIdRef.current &&
+        message.mentions.some((item) => item.memberId === memberIdRef.current)
+      ) {
+        setMentions((current) => [...current, message].slice(-50));
+      }
       if (message.memberId !== memberIdRef.current && !isLooking()) {
         setUnseenCount((count) => count + 1);
         if (soundOnRef.current) playNotificationSound();
       }
+      // Não descarta as antigas enquanto a pessoa está lendo o histórico.
+      const following = followRef.current;
       setMessages((current) =>
         current.some((item) => item.id === message.id)
           ? current
-          : [...current, message].slice(-100),
+          : [...current, message].slice(following ? -loadedMessages : 0),
       );
     });
     socket.connect();
@@ -371,17 +377,52 @@ export default function ChatRoom({
     inputRef.current?.focus();
   }
 
-  function showQuoted(messageId: number) {
+  function highlightMessage(messageId: number) {
     const element = document.getElementById(`message-${messageId}`);
-    if (!element) {
-      setError("A mensagem original é antiga e não está mais carregada.");
-      return;
-    }
+    if (!element) return false;
     followRef.current = false;
     element.scrollIntoView({ block: "center" });
     element.classList.remove("message-highlight");
     void element.offsetWidth; // Reinicia a animação em toques seguidos.
     element.classList.add("message-highlight");
+    return true;
+  }
+
+  // Só as mensagens recentes ficam na tela; as mais antigas vêm do servidor.
+  function showMessage(messageId: number) {
+    if (highlightMessage(messageId)) return;
+    const socket = socketRef.current;
+    if (!socket?.connected) {
+      setError("Sem conexão. Tente novamente em instantes.");
+      return;
+    }
+    socket.timeout(sendTimeout).emit("chat:history", messageId, (timeoutError, result) => {
+      if (timeoutError || !result.ok || !result.messages) {
+        setError(result?.error ?? "Não foi possível carregar a mensagem.");
+        return;
+      }
+      const { messages: history } = result;
+      followRef.current = false;
+      setError("");
+      flushSync(() => setMessages(history));
+      highlightMessage(messageId);
+    });
+  }
+
+  function updateMention(text: string, caret: number) {
+    setMention(findMentionQuery(text, caret));
+    setMentionIndex(0);
+  }
+
+  function insertMention(member: RoomMember) {
+    if (!mention) return;
+    const before = `${draft.slice(0, mention.start)}@${member.name} `;
+    const after = draft.slice(mention.start + 1 + mention.query.length).replace(/^ /, "");
+    setMention(null);
+    inputRef.current?.focus();
+    if (before.length + after.length > maxTextLength) return;
+    caretRef.current = before.length;
+    changeDraft(before + after);
   }
 
   function toggleSound() {
@@ -422,6 +463,7 @@ export default function ChatRoom({
     const text = draft.trim();
     if (!text || !connected) return;
     setDraft("");
+    setMention(null);
     setReplyingTo(null);
     setEmojiOpen(false);
     stopTyping();
@@ -513,6 +555,32 @@ export default function ChatRoom({
       .map((member) => member.name),
   );
 
+  const suggestions = mention
+    ? [...onlineMembers, ...offlineMembers]
+        .filter(
+          (member) =>
+            member.id !== memberId && matchesMentionQuery(member.name, mention.query),
+        )
+        .slice(0, 6)
+    : [];
+  const activeSuggestion = suggestions[Math.min(mentionIndex, suggestions.length - 1)];
+
+  function handleSuggestionKey(key: string) {
+    if (!activeSuggestion) return false;
+    if (key === "ArrowDown" || key === "ArrowUp") {
+      const step = key === "ArrowDown" ? 1 : -1;
+      const index = suggestions.indexOf(activeSuggestion);
+      setMentionIndex((index + step + suggestions.length) % suggestions.length);
+    } else if (key === "Enter" || key === "Tab") {
+      insertMention(activeSuggestion);
+    } else if (key === "Escape") {
+      setMention(null);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
   function renderMember(member: RoomMember) {
     const typing = member.online && member.id !== memberId && typingIds.includes(member.id);
     return (
@@ -542,10 +610,11 @@ export default function ChatRoom({
         <div className="topbar-right">
           <span className="online-indicator">
             <span className={`status-dot ${connected ? "is-online" : ""}`} />
-            {connected ? "ao vivo" : "conectando"}
+            <span className="online-text">{connected ? "ao vivo" : "conectando"}</span>
           </span>
           <span className="topbar-divider" />
           <span className="topbar-caption">feito para conversar</span>
+          <MentionsBox room={room} mentions={mentions} onSelect={showMessage} />
           <button
             className="topbar-button"
             type="button"
@@ -696,10 +765,11 @@ export default function ChatRoom({
                           message={message}
                           grouped={grouped}
                           isOwn={memberId !== null && message.memberId === memberId}
+                          viewerId={memberId}
                           members={members}
                           onReply={startReply}
                           onOpenImage={setPreviewImage}
-                          onShowQuoted={showQuoted}
+                          onShowQuoted={showMessage}
                         />
                       </Fragment>
                     );
@@ -734,6 +804,28 @@ export default function ChatRoom({
                 sendMessage();
               }}
             >
+              {activeSuggestion && (
+                <ul className="mention-suggestions" id="mention-suggestions" role="listbox" aria-label="Pessoas para mencionar">
+                  {suggestions.map((member) => (
+                    <li
+                      key={member.id}
+                      id={`mention-option-${member.id}`}
+                      role="option"
+                      aria-selected={member === activeSuggestion}
+                      // Mantém o foco (e o teclado do celular) no campo de texto.
+                      onPointerDown={(event) => event.preventDefault()}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => insertMention(member)}
+                    >
+                      <span className={`avatar ${avatarColor(member.name)}`} aria-hidden="true">
+                        {initials(member.name)}
+                      </span>
+                      <span className="online-name">{member.name}</span>
+                      <small>{member.online ? "online" : "offline"}</small>
+                    </li>
+                  ))}
+                </ul>
+              )}
               {replyingTo && (
                 <div className="reply-preview">
                   <span className="reply-preview-copy">
@@ -756,8 +848,27 @@ export default function ChatRoom({
                 rows={1}
                 maxLength={maxTextLength}
                 value={draft}
-                onChange={(event) => changeDraft(event.target.value)}
+                aria-autocomplete="list"
+                aria-controls={activeSuggestion ? "mention-suggestions" : undefined}
+                aria-activedescendant={
+                  activeSuggestion ? `mention-option-${activeSuggestion.id}` : undefined
+                }
+                onChange={(event) => {
+                  changeDraft(event.target.value);
+                  updateMention(event.target.value, event.target.selectionStart);
+                }}
+                onSelect={(event) => {
+                  const caret = event.currentTarget.selectionStart;
+                  if (mention && caret !== mention.start + 1 + mention.query.length) {
+                    setMention(null);
+                  }
+                }}
+                onBlur={() => setMention(null)}
                 onKeyDown={(event) => {
+                  if (!event.nativeEvent.isComposing && handleSuggestionKey(event.key)) {
+                    event.preventDefault();
+                    return;
+                  }
                   if (event.key === "Escape") setReplyingTo(null);
                   if (
                     event.key === "Enter" &&

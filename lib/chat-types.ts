@@ -5,6 +5,12 @@ export interface QuotedMessage {
   imageUrl: string | null;
 }
 
+export interface Mention {
+  memberId: number;
+  /** Apelido como estava quando a mensagem foi enviada. */
+  name: string;
+}
+
 export interface ChatMessage {
   id: number;
   /** Autor; nulo em mensagens anteriores à existência de participantes. */
@@ -14,6 +20,7 @@ export interface ChatMessage {
   imageUrl: string | null;
   createdAt: string;
   replyTo: QuotedMessage | null;
+  mentions: Mention[];
 }
 
 export interface NewMessage {
@@ -42,6 +49,14 @@ export interface JoinAcknowledgement {
   ok: boolean;
   memberId?: number;
   messages?: ChatMessage[];
+  /** Mensagens que mencionam quem entrou, da mais antiga para a mais nova. */
+  mentions?: ChatMessage[];
+  error?: string;
+}
+
+export interface HistoryAcknowledgement {
+  ok: boolean;
+  messages?: ChatMessage[];
   error?: string;
 }
 
@@ -62,6 +77,10 @@ export interface ClientToServerEvents {
     room: string,
     identity: JoinIdentity,
     acknowledge?: (result: JoinAcknowledgement) => void,
+  ) => void;
+  "chat:history": (
+    messageId: number,
+    acknowledge: (result: HistoryAcknowledgement) => void,
   ) => void;
   "chat:rename": (name: string) => void;
   "chat:read": (messageId: number) => void;

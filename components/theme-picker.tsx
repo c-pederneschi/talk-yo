@@ -13,6 +13,7 @@ import {
   type Hsv,
   type ThemeColors,
 } from "@/lib/theme";
+import { useDismiss } from "@/lib/use-dismiss";
 
 type Target = keyof ThemeColors;
 
@@ -38,21 +39,7 @@ export default function ThemePicker() {
     updateFavicon();
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    function closeOnOutsidePress(event: PointerEvent) {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    }
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape") setOpen(false);
-    }
-    document.addEventListener("pointerdown", closeOnOutsidePress);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsidePress);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [open]);
+  useDismiss(open, () => setOpen(false), rootRef);
 
   function changeTheme(next: ThemeColors) {
     setTheme(next);
@@ -112,7 +99,7 @@ export default function ThemePicker() {
       </button>
 
       {open && (
-        <section className="theme-panel" aria-label="Cores do site">
+        <section className="popover-panel theme-panel" aria-label="Cores do site">
           <h2>Cores do site</h2>
           <div className="theme-presets">
             {themePresets.map((preset) => (
