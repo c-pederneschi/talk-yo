@@ -1,6 +1,6 @@
 # talkyo
 
-Um chat em tempo real feito com Next.js, Socket.IO e SQLite. Cada conversa tem um link próprio, como `/nomedasala`; quem abre o link escolhe um apelido antes de entrar. Inclui emojis e envio de imagens.
+Um chat em tempo real feito com Next.js, Socket.IO e SQLite. Cada conversa tem um link próprio, como `/nomedasala`; quem abre o link escolhe um apelido antes de entrar. Inclui emojis, envio de imagens e a lista de quem está online na sala.
 
 ## Requisitos
 

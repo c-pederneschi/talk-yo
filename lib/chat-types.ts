@@ -7,9 +7,19 @@ export interface ChatMessage {
 }
 
 export interface NewMessage {
-  name: string;
   text: string;
   imageUrl?: string | null;
+}
+
+export interface OnlineUser {
+  id: string;
+  name: string;
+  isYou: boolean;
+}
+
+export interface JoinIdentity {
+  name: string;
+  clientId: string;
 }
 
 export interface JoinAcknowledgement {
@@ -25,19 +35,24 @@ export interface SendAcknowledgement {
 
 export interface ServerToClientEvents {
   "chat:new": (message: ChatMessage) => void;
+  "presence:update": (users: OnlineUser[]) => void;
 }
 
 export interface ClientToServerEvents {
   "chat:join": (
     room: string,
+    identity: JoinIdentity,
     acknowledge?: (result: JoinAcknowledgement) => void,
   ) => void;
+  "chat:rename": (name: string) => void;
   "chat:send": (
     message: NewMessage,
-    acknowledge?: (result: SendAcknowledgement) => void,
+    acknowledge: (result: SendAcknowledgement) => void,
   ) => void;
 }
 
 export interface ChatSocketData {
   room?: string;
+  name?: string;
+  clientId?: string;
 }
