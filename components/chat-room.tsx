@@ -9,6 +9,7 @@ import type {
   RoomMember,
   ServerToClientEvents,
 } from "@/lib/chat-types";
+import CameraDialog from "@/components/camera-dialog";
 import EmojiPicker from "@/components/emoji-picker";
 import MentionsBox from "@/components/mentions-box";
 import MessageItem from "@/components/message-item";
@@ -32,6 +33,9 @@ const sendTimeout = 10_000;
 
 const joinRetryDelay = 4_000;
 const reconnectTimeout = 20_000;
+const uploadTimeout = 45_000;
+// Marca que o celular saiu da página para a galeria ou a câmera.
+const pickingStorageKey = "talkyo-picking-image";
 const typingInterval = 2_000;
 const typingIdle = 3_000;
 const typingExpiry = 6_000;
@@ -111,6 +115,9 @@ export default function ChatRoom({
   const [nameDraft, setNameDraft] = useState("");
   const [sendingImage, setSendingImage] = useState(false);
   const [canPasteImage, setCanPasteImage] = useState(false);
+  const [touchDevice, setTouchDevice] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [pickerNotice, setPickerNotice] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [error, setError] = useState("");
   const [previewImage, setPreviewImage] = useState<string | null>(null);
@@ -146,6 +153,7 @@ export default function ChatRoom({
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const systemCameraRef = useRef<HTMLInputElement>(null);
   const previewDialogRef = useRef<HTMLDialogElement>(null);
 
   // Só conta como lida a mensagem que a pessoa tem mesmo diante dos olhos.
@@ -475,9 +483,9 @@ export default function ChatRoom({
   // Vale na página toda: a pessoa pode colar sem antes tocar no campo de texto.
   useEffect(() => {
     // No computador, o Ctrl+V já resolve.
-    setCanPasteImage(
-      !window.matchMedia("(hover: hover)").matches && "read" in (navigator.clipboard ?? {}),
-    );
+    const touch = !window.matchMedia("(hover: hover)").matches;
+    setTouchDevice(touch);
+    setCanPasteImage(touch && "read" in (navigator.clipboard ?? {}));
     function handlePaste(event: ClipboardEvent) {
       const target = event.target;
       const otherField =
@@ -490,6 +498,26 @@ export default function ChatRoom({
     }
     document.addEventListener("paste", handlePaste);
     return () => document.removeEventListener("paste", handlePaste);
+  }, []);
+
+  // Se a marca sobreviveu até aqui, a página foi fechada com a câmera ou a galeria aberta.
+  useEffect(() => {
+    const clear = () => window.sessionStorage.removeItem(pickingStorageKey);
+    if (window.sessionStorage.getItem(pickingStorageKey)) {
+      clear();
+      setPickerNotice(true);
+    }
+    // Quem voltou sem escolher nada também não precisa mais dela.
+    let timer: number | undefined;
+    function handleReturn() {
+      window.clearTimeout(timer);
+      if (document.visibilityState === "visible") timer = window.setTimeout(clear, 3000);
+    }
+    document.addEventListener("visibilitychange", handleReturn);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleReturn);
+    };
   }, []);
 
   async function pasteFromClipboard() {
@@ -556,6 +584,38 @@ export default function ChatRoom({
     }
   }
 
+  // Ao voltar para a página, a primeira tentativa pode usar uma conexão já morta.
+  async function postImage(body: FormData) {
+    const post = () =>
+      fetch("/api/upload", { method: "POST", body, signal: AbortSignal.timeout(uploadTimeout) });
+    try {
+      return await post();
+    } catch (networkError) {
+      if (!(networkError instanceof TypeError)) {
+        throw new Error("O envio demorou demais. Verifique a internet e tente de novo.");
+      }
+      await waitForRoom();
+      return post();
+    }
+  }
+
+  function openPicker(input: HTMLInputElement | null) {
+    window.sessionStorage.setItem(pickingStorageKey, "1");
+    input?.click();
+  }
+
+  function handlePicked(input: HTMLInputElement) {
+    window.sessionStorage.removeItem(pickingStorageKey);
+    const file = input.files?.[0];
+    if (file) void uploadImage(file);
+  }
+
+  function openCamera() {
+    setError("");
+    if ("mediaDevices" in navigator) setCameraOpen(true);
+    else openPicker(systemCameraRef.current);
+  }
+
   async function uploadImage(file: File) {
     const caption = draft.trim();
     const reply = replyingTo;
@@ -564,13 +624,11 @@ export default function ChatRoom({
     stopTyping();
     setError("");
     setSendingImage(true);
+    setPickerNotice(false);
     try {
       const formData = new FormData();
       formData.append("file", await prepareImage(file), "imagem");
-      const response = await fetch("/api/upload", {
-        method: "POST",
-        body: formData,
-      });
+      const response = await postImage(formData);
       const result = (await response.json().catch(() => ({}))) as {
         imageUrl?: string;
         error?: string;
@@ -591,6 +649,7 @@ export default function ChatRoom({
     } finally {
       setSendingImage(false);
       if (fileRef.current) fileRef.current.value = "";
+      if (systemCameraRef.current) systemCameraRef.current.value = "";
     }
   }
 
@@ -955,6 +1014,12 @@ export default function ChatRoom({
                   </button>
                 </div>
               )}
+              {pickerNotice && (
+                <p className="error-message" role="alert">
+                  O celular fechou a página antes de a foto chegar. Para tirar uma foto, use o
+                  botão da câmera aqui embaixo.
+                </p>
+              )}
               {sendingImage && (
                 <p className="sending-image" role="status">Enviando imagem…</p>
               )}
@@ -1008,10 +1073,15 @@ export default function ChatRoom({
                     type="file"
                     accept="image/*"
                     hidden
-                    onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      if (file) void uploadImage(file);
-                    }}
+                    onChange={(event) => handlePicked(event.target)}
+                  />
+                  <input
+                    ref={systemCameraRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    hidden
+                    onChange={(event) => handlePicked(event.target)}
                   />
                   <button
                     className="tool-button"
@@ -1019,7 +1089,7 @@ export default function ChatRoom({
                     aria-label="Enviar imagem"
                     title="Enviar imagem"
                     disabled={sendingImage || !connected}
-                    onClick={() => fileRef.current?.click()}
+                    onClick={() => openPicker(fileRef.current)}
                   >
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                       <rect x="3.5" y="4.5" width="17" height="15" rx="3" />
@@ -1027,6 +1097,21 @@ export default function ChatRoom({
                       <path d="m5 17 4.5-4.5a2 2 0 0 1 2.8 0L17 17l2-2 1.5 1.5" />
                     </svg>
                   </button>
+                  {touchDevice && (
+                    <button
+                      className="tool-button"
+                      type="button"
+                      aria-label="Tirar foto com a câmera"
+                      title="Tirar foto"
+                      disabled={sendingImage || !connected}
+                      onClick={openCamera}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 8.5a2 2 0 0 1 2-2h1.8L9.3 4.5h5.4l1.5 2H18a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
+                        <circle cx="12" cy="12.5" r="3.3" />
+                      </svg>
+                    </button>
+                  )}
                   {canPasteImage && (
                     <button
                       className="tool-button"
@@ -1081,6 +1166,19 @@ export default function ChatRoom({
         <span>um cantinho para boas conversas <span className="footer-heart">♥</span></span>
         <span>talkyo © 2025</span>
       </footer>
+      {cameraOpen && (
+        <CameraDialog
+          onPhoto={(photo) => {
+            setCameraOpen(false);
+            void uploadImage(photo);
+          }}
+          onClose={() => setCameraOpen(false)}
+          onUseSystemCamera={() => {
+            setCameraOpen(false);
+            openPicker(systemCameraRef.current);
+          }}
+        />
+      )}
       <dialog
         className="image-viewer"
         ref={previewDialogRef}
